@@ -7,7 +7,6 @@ import { setTimeout as delay } from "node:timers/promises";
 const origin = new URL(process.env.PORTFOLIO_TEST_URL ?? "http://localhost:19327").origin;
 const cdp = process.env.CHROMIUM_CDP ?? "http://127.0.0.1:19328";
 const output = process.env.PORTFOLIO_SCREENSHOTS;
-const diagnostic = process.argv.includes("--diagnose");
 assert(["localhost", "127.0.0.1"].includes(new URL(origin).hostname), "Usa un servidor de prueba local aislado.");
 const target = await (await fetch(`${cdp}/json/new?about:blank`, { method: "PUT" })).json();
 const socket = new WebSocket(target.webSocketDebuggerUrl);
@@ -61,9 +60,12 @@ async function click(selector) {
   const point = await center(selector);
   await mouse("mousePressed", point, true); await mouse("mouseReleased", point);
 }
+async function key(type, key, windowsVirtualKeyCode, modifiers = 0, text) {
+  await call("Input.dispatchKeyEvent", { type, key, code: key, windowsVirtualKeyCode, modifiers, text });
+}
 async function enter() {
-  await call("Input.dispatchKeyEvent", { type:"keyDown", key:"Enter", code:"Enter", text:"\r", windowsVirtualKeyCode:13 });
-  await call("Input.dispatchKeyEvent", { type:"keyUp", key:"Enter", code:"Enter", windowsVirtualKeyCode:13 });
+  await key("keyDown", "Enter", 13, 0, "\r");
+  await key("keyUp", "Enter", 13);
 }
 async function moments(selector) {
   await ev(`${$(selector)}.scrollIntoView({block:'center',behavior:'instant'})`);
@@ -87,37 +89,78 @@ async function snapshot(name) {
 }
 function geometry() {
   return ev(`(() => {
-    const stage = document.querySelector('.topology-space'), plane = document.querySelector('.topology-plane');
-    const box = (e) => {const r=e.getBoundingClientRect();return [r.left,r.top,r.right,r.bottom].map(n=>Math.round(n*10)/10);};
-    return {transform:getComputedStyle(plane).transform, plane:box(plane), stage:box(stage), panel:box(document.querySelector('.topology')),
-      header:box(document.querySelector('.masthead')), footer:box(document.querySelector('.site-footer')),
-      nodes:[...stage.querySelectorAll('.topology-node')].map(box), label:parseFloat(getComputedStyle(stage.querySelector('.node-label')).fontSize),
-      root:parseFloat(getComputedStyle(document.documentElement).fontSize), width:document.documentElement.clientWidth, scrollWidth:document.documentElement.scrollWidth,
-      active:document.querySelector('.topology-node[aria-current]')?.hash};
+    const scene = document.querySelector('.topology-space'), stage = scene.getBoundingClientRect();
+    const box = e => {const r=e.getBoundingClientRect();return [r.left,r.top,r.right,r.bottom];};
+    const by = selector => box(document.querySelector(selector));
+    const relative = ([l,t,r,b]) => [l-stage.x,t-stage.y,r-stage.x,b-stage.y];
+    const screen = (element, points) => {
+      const {a,b,c,d,e,f} = element.getScreenCTM();
+      return points.flatMap(([x,y]) => [a*x+c*y+e-stage.x,b*x+d*y+f-stage.y]);
+    };
+    const faces = [...scene.querySelectorAll('polygon')];
+    const traces = [...scene.querySelectorAll('line')];
+    const list = [...scene.querySelectorAll('.topology-node')];
+    const platform = faces.flatMap(face => screen(face, [...face.points].map(p => [p.x,p.y])));
+    return {platform, inset:list.map(a => a.querySelector('.node-glyph').getBoundingClientRect().top - a.getBoundingClientRect().top), shape:[
+      stage.width, stage.height, ...platform,
+      ...traces.flatMap(line => screen(line, [[line.x1.baseVal.value,line.y1.baseVal.value],[line.x2.baseVal.value,line.y2.baseVal.value]])),
+      ...list.flatMap(node => [node,node.querySelector('.node-glyph'),node.querySelector('.node-label')].flatMap(e => relative(box(e))))
+    ], stage:box(scene), painted:[...faces,...traces].map(box), nodes:list.map(box),
+      title:by('.topology-header h2'), reset:by('.topology-reset'), info:by('.topology-status'), panel:by('.topology'),
+      header:by('.masthead'), footer:by('.site-footer'), viewport:[0,0,innerWidth,innerHeight],
+      width:document.documentElement.clientWidth, scrollWidth:document.documentElement.scrollWidth,
+      active:scene.querySelector('[aria-current]')?.hash, infoLabel:document.querySelector('.topology-status strong').textContent,
+      activeLabel:scene.querySelector('[aria-current] .node-label')?.textContent,
+      lit:traces.filter(e=>e.dataset.related==='true').length, scroll:scrollY};
   })()`);
+}
+const maxDelta = (a,b) => Math.max(...a.map((n,i) => Math.abs(n-b[i])));
+function sameGeometry(before, after, reason) {
+  assert.equal(after.shape.length, before.shape.length, reason);
+  const delta = maxDelta(before.shape,after.shape);
+  assert(delta <= .6, `${reason}: diferencia proyectada máxima ${delta.toFixed(2)} px`);
+}
+async function scrollPage(progress) {
+  await ev(`scrollTo({top:(document.documentElement.scrollHeight-innerHeight)*${progress},behavior:'instant'})`);
+  await settled();
+  assert(await ev(`Math.abs(scrollY-(document.documentElement.scrollHeight-innerHeight)*${progress}) <= 1`));
 }
 const contained = ([l,t,r,b], [L,T,R,B]) => l >= L-1 && t >= T-1 && r <= R+1 && b <= B+1;
 const disjoint = ([l,t,r,b], [L,T,R,B]) => r <= L + 1 || R <= l + 1 || b <= T + 1 || B <= t + 1;
 const node = id => `.topology-node[href="#${id}"]`;
-const dragEvents = () => events.filter(event=>event.type === "topology" && event.target === "arrastre");
-async function waitForDrags(count) {
-  for (let attempt = 0; attempt < 30 && dragEvents().length < count; attempt++) await delay(20);
-  assert.equal(dragEvents().length, count);
-}
+const nodeEvents = () => events.filter(event=>event.type === "topology" && event.target === "nodo");
 async function motionBounds() {
   const frame = await geometry();
-  assert(contained(frame.plane, frame.stage) && frame.nodes.every(box => contained(box, frame.stage)),
+  assert.equal(frame.scrollWidth, frame.width);
+  assert(frame.header[3] <= frame.panel[1] + 1 && frame.panel[3] <= frame.footer[1] + 1,
+    "La tarjeta invade la cabecera o el pie de página");
+  assert(frame.painted.every(box => contained(box, frame.stage)) && frame.nodes.every(box => contained(box, frame.stage)),
     `Proyección fuera del escenario: ${JSON.stringify(frame)}`);
-  assert(frame.nodes.every((a, i) => frame.nodes.slice(i + 1).every(b => disjoint(a,b))), `Controles solapados: ${JSON.stringify(frame.nodes)}`);
-  const controls = await ev(`[...document.querySelectorAll('.topology-node')].every(a => {
-    const r=a.querySelector('.node-glyph').getBoundingClientRect();
-    const label=a.querySelector('.node-label'), font=getComputedStyle(label);
-    return document.elementFromPoint(r.x+r.width/2,r.y+r.height/2)?.closest('a') === a &&
-      label.getBoundingClientRect().width + 1 >= label.offsetWidth &&
-      label.getBoundingClientRect().height <= parseFloat(font.lineHeight)+parseFloat(font.paddingTop)+parseFloat(font.paddingBottom)+1;
-  })`);
-  assert(controls, "El objetivo táctil no coincide con el nodo o su texto está comprimido.");
+  assert(frame.nodes.every((a, i) => frame.nodes.slice(i+1).every(b => disjoint(a,b))), "Nodos solapados");
+  for (const box of [frame.title,frame.reset,frame.info]) {
+    assert(contained(box,frame.viewport) && disjoint(box,frame.stage), "Título, restauración o información fuera de su región visible");
+  }
+  assert.equal(frame.infoLabel,frame.activeLabel);
+  const hits = await ev(`(() => {
+    const hit = el => {const r=el.getBoundingClientRect();return el.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));};
+    return [...document.querySelectorAll('.topology-header h2, .topology-reset, .topology-status strong')].every(hit) &&
+      [...document.querySelectorAll('.topology-node')].every(a => {
+        const label=a.querySelector('.node-label'), font=getComputedStyle(label), r=label.getBoundingClientRect();
+        return hit(a.querySelector('.node-glyph')) && hit(label) &&
+          parseFloat(font.fontSize) >= parseFloat(getComputedStyle(document.documentElement).fontSize) &&
+          Math.abs(r.width-label.offsetWidth) <= 1 && Math.abs(r.height-label.offsetHeight) <= 1 &&
+          r.height <= parseFloat(font.lineHeight)+parseFloat(font.paddingTop)+parseFloat(font.paddingBottom)+1;
+      });
+  })()`);
+  assert(hits, "Una etiqueta no es legible o un control está tapado.");
   return frame;
+}
+
+async function hover({ stage:[left,top,right,bottom] }, x, y) {
+  const point = {x:left+(right-left)*x,y:top+(bottom-top)*y};
+  await mouse("mouseMoved",point);
+  await settled();
+  return point;
 }
 
 async function typography() {
@@ -139,25 +182,53 @@ async function interactions() {
   await until("document.documentElement.dataset.analytics === 'on'");
   await navigate("/", `!!${$('.masthead')}`);
   assert.equal(await ev("document.documentElement.dataset.analytics"), "on");
-  const neutral = (await geometry()).transform;
-  const stage = await center(".topology-space");
-  await mouse("mouseMoved",{ x:stage.x-92, y:stage.y-61 });
-  await settled();
-  assert.notEqual((await motionBounds()).transform, neutral);
-  const before = dragEvents().length;
-  for (const sign of [-1, 1]) {
-    await mouse("mousePressed", stage, true);
-    for (const distance of [12,26,52,98,145]) {
-      await mouse("mouseMoved",{ x:stage.x+sign*distance, y:stage.y+sign*distance*.6 },true);
-    }
-    await settled(); await motionBounds();
-    await mouse("mouseReleased",{x:stage.x+sign*145,y:stage.y+sign*87});
+  const neutral = await motionBounds();
+  const before = events.filter(event=>event.type === "topology" && event.target !== "restaurar").length;
+  for (const [progress,x,y] of [[0,.05,.05],[.7,.95,.05],[1,.95,.95]]) {
+    await scrollPage(progress);
+    const baseline = await motionBounds();
+    const point = await hover(baseline,x,y);
+    const changed = await motionBounds();
+    assert(maxDelta(baseline.platform,changed.platform) > 8, "Mover el cursor no inclinó la plataforma");
+    const to = {x:point.x-35,y:point.y+65};
+    await mouse("mousePressed",point,true);
+    await mouse("mouseMoved",to,true);
+    await mouse("mouseReleased",to);
+    await settled();
+    sameGeometry(changed,await motionBounds(),"Arrastrar con el botón pulsado inclinó la plataforma");
+    await click(".topology-reset");
+    await settled();
+    const reset = await motionBounds();
+    sameGeometry(neutral,reset,`El clic no restauró la geometría al ${progress*100}%`);
+    assert.equal(reset.scroll,baseline.scroll);
+    assert.equal(reset.active,baseline.active);
   }
-  await waitForDrags(before+2);
-  assert.equal(await ev("location.hash"), "");
-  await click(".topology-reset");
+  assert.equal(events.filter(event=>event.type === "topology" && event.target !== "restaurar").length,before,
+    "El hover o el arrastre generaron un evento de interacción");
+  await scrollPage(.3);
+  const frame = await motionBounds();
+  const selector = `${node("inicio")} .node-glyph`;
+  await mouse("mouseMoved",await center(selector));
+  await delay(180);
+  const lifted = await motionBounds();
+  assert(lifted.lit > frame.lit, "El hover no resalta las conexiones");
+  const rises = frame.inset.map((value,i)=>value-lifted.inset[i]);
+  assert(rises[0] >= 5 && rises.slice(1).every(rise=>Math.abs(rise) < .6),
+    `Solo debe elevarse el nodo bajo el puntero: ${rises}`);
+  await snapshot("mapa-hover");
+  await hover(frame,.03,.5);
+  await delay(180);
+  assert(maxDelta(frame.inset,(await motionBounds()).inset) < .6, "El nodo no volvió a la plataforma");
+  await mouse("mouseMoved",await center(".masthead"));
   await settled();
-  assert.equal((await motionBounds()).transform, neutral);
+  sameGeometry(neutral,await motionBounds(),"La plataforma no se centró al salir de la escena");
+  await call("Emulation.setEmulatedMedia",{features:[{name:"prefers-reduced-motion",value:"reduce"}]});
+  await mouse("mouseMoved",await center(selector));
+  await settled();
+  const reduced = await motionBounds();
+  sameGeometry(neutral,reduced,"El hover movió el mapa con movimiento reducido");
+  assert(reduced.lit > frame.lit, "Se perdió el resaltado con movimiento reducido");
+  assert.equal(await ev("location.hash"),"");
   await ev(`${$(node('experiencia'))}.focus()`);
   await enter();
   await until(`${$(node('experiencia'))}.getAttribute('aria-current') === 'location'`);
@@ -187,17 +258,16 @@ async function interactions() {
   await touch(".topology-toggle");
   await until(`${$('.topology-toggle')}.getAttribute('aria-expanded') === 'true'`);
   await settled();
-  const touchBaseline = dragEvents().length;
-  await touch(node("perfil"), 98);
-  await settled(); await motionBounds();
-  await waitForDrags(touchBaseline+1);
-  assert.equal(await ev("location.hash"), "");
+  const touchNeutral = await motionBounds();
+  await touch(".topology-space",65);
+  await settled();
+  sameGeometry(touchNeutral,await motionBounds(),"Un gesto horizontal táctil inclinó la plataforma");
+  assert.equal(await ev("location.hash"),"");
   await ev("new Promise(resolve => { window.scrollSettled = false; document.addEventListener('scrollend', () => { window.scrollSettled = true; }, { once: true }); resolve(true); })");
   await touch(".topology-space",0,-115);
   await until("scrollY > 50");
   await until("window.scrollSettled === true");
-  await motionBounds();
-  assert.equal(dragEvents().length-touchBaseline,1);
+  sameGeometry(touchNeutral,await motionBounds(),"El scroll táctil modificó la vista");
   await touch(node("proyectos"));
   await until("location.hash === '#proyectos'");
   await until(`${$(node('proyectos'))}.getAttribute('aria-current') === 'location'`);
@@ -207,11 +277,12 @@ async function interactions() {
 
   if (process.env.PORTFOLIO_TEST_ADMIN_KEY_FILE) {
     const key = (await readFile(process.env.PORTFOLIO_TEST_ADMIN_KEY_FILE,"utf8")).trim();
-    const drag = dragEvents().at(-1);
+    const selected = nodeEvents().at(-1);
+    assert(selected, "La selección de nodo no registró un evento");
     await viewport(1366,768,false,"light",true);
     await navigate(`/interactions?q=${encodeURIComponent(key)}`, `location.pathname === '/interactions' && !location.search && !!${$('#visitantes')}`);
     await typography();
-    const checkbox = `input[name="ref"][value="${drag.eventId}"]`;
+    const checkbox = `input[name="ref"][value="${selected.eventId}"]`;
     await moments(checkbox);
     await click(checkbox);
     await moments("#remove-events button");
@@ -222,45 +293,49 @@ async function interactions() {
     await ev("scrollTo(0,0)");
     await snapshot("panel-claro");
   } else console.log("NOT EXECUTED: confirmación administrativa en Chromium (falta clave de prueba).");
-  console.log("Interfaz: arrastre, reinicio de vista, teclado, scroll táctil, navegación, contenido y privacidad.");
+  console.log("Interfaz: hover, elevación individual, restauración, teclado, scroll táctil, navegación, contenido y privacidad.");
 }
 
 try {
   await Promise.all(["Page.enable", "Runtime.enable", "Log.enable", "Network.enable"].map(method => call(method)));
-  if (!diagnostic) await call("Storage.clearDataForOrigin", { origin, storageTypes:"cookies,local_storage" });
-  for (const [width, height, mode] of [[390,844,"dark"],[768,1024,"light"],[1366,768,"dark"],[1920,1080,"light"]]) {
-    await viewport(width, height, width <= 768, mode, true);
-    const measurements = [];
-    for (const progress of [0,.3,.7,1,0,1,0]) {
-      await ev(`scrollTo({top:(document.documentElement.scrollHeight-innerHeight)*${progress},behavior:'instant'})`);
+  await call("Storage.clearDataForOrigin", { origin, storageTypes:"cookies,local_storage" });
+  for (const [width, height, mode] of [[390,844,"dark"],[768,1024,"light"],[1366,768,"light"],[1920,1080,"dark"]]) {
+    await viewport(width, height, width <= 768, mode, width !== 1366);
+    if (width <= 768) {
+      await click(".topology-toggle");
+      await until(`${$('.topology-toggle')}.getAttribute('aria-expanded') === 'true'`);
       await settled();
-      if (width <= 768) { await click(".topology-toggle"); await settled(); }
-      const frame = await geometry();
-      measurements.push(frame);
-      if (!diagnostic) {
-        assert.equal(frame.scrollWidth, frame.width);
-        assert(frame.header[3] <= frame.panel[1] + 1 && frame.panel[3] <= frame.footer[1] + 1,
-          `Mapa fuera del espacio entre cabecera y pie: ${width} a ${progress}`);
-        assert(frame.label >= frame.root, `Rótulo por debajo de 1rem: ${width}`);
-        await motionBounds();
-        if (progress === .7 && (width === 390 || width === 768)) await snapshot(`mapa-${width}-${mode}`);
-      }
-      if (width <= 768) { await click(".topology-toggle"); await settled(); }
     }
-    assert.equal(new Set(measurements.map(frame => frame.transform)).size, 1, `Geometría acumulativa: ${width}`);
-    if (diagnostic) console.log(width, JSON.stringify(measurements.slice(0,4).map(({ plane,stage,panel,header,footer,nodes,label,root,active }) => ({plane,stage,panel,header,footer,clipped:nodes.filter(node=>!contained(node,stage)).length,label,root,active}))));
-    else {
-      await typography();
-      assert.equal(measurements[0].active, "#inicio");
-      assert.equal(measurements[3].active, "#contacto");
-      console.log(`${width}×${height}: límites del mapa, texto y ciclos de scroll correctos.`);
-      if (width === 1920) await snapshot(`escritorio-${mode}`);
+    const initial = await motionBounds();
+    assert.equal(initial.active,"#inicio");
+    if (width === 1366) {
+      const wheel = await hover(initial,.5,.98);
+      const beforeWheel = await motionBounds();
+      assert(maxDelta(initial.platform,beforeWheel.platform) > 4);
+      await call("Input.dispatchMouseEvent",{type:"mouseWheel",...wheel,deltaX:0,deltaY:370});
+      await until("scrollY >= 360");
+      await settled();
+      sameGeometry(beforeWheel,await motionBounds(),"La rueda movió la escena bajo el cursor y cambió su geometría");
+      await mouse("mouseMoved",await center(".masthead"));
+      await settled();
+      sameGeometry(initial,await motionBounds(),"La vista no volvió a su orientación inicial");
     }
+    for (const [sample,progress] of [0,.3,.7,1,0,1,0].entries()) {
+      await scrollPage(progress);
+      const frame = await motionBounds();
+      sameGeometry(initial,frame,`${width}×${height} a ${progress*100}%`);
+      if (progress === 1) assert.equal(frame.active,"#contacto");
+      if (progress === 0) assert.equal(frame.active,"#inicio");
+      if (sample < 4 && (width === 390 || width === 1366)) {
+        if (progress === 0) await snapshot(`mapa-${width}-inicio`);
+        if (progress === 1) await snapshot(`mapa-${width}-final`);
+      } else if (progress === .7) await snapshot(`mapa-${width}-scroll`);
+    }
+    await typography();
+    console.log(`${width}×${height}: proyección invariable, contención, controles y legibilidad.`);
   }
-  if (!diagnostic) {
-    await interactions();
-    assert.deepEqual(errors, []);
-  }
+  await interactions();
+  assert.deepEqual(errors, []);
 } finally {
   socket.close();
   await fetch(`${cdp}/json/close/${target.id}`);

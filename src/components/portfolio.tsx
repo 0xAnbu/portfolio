@@ -194,7 +194,7 @@ export default function Portfolio({ contactEnabled }: { contactEnabled: boolean 
         <section id="proyectos" tabIndex={-1} className="folio-section"><SectionHeading caption="Código e investigación" title="Proyectos" /><ProjectCards /></section>
         <section id="contacto" tabIndex={-1} className="folio-section contact-section">
           <SectionHeading caption="Contacto profesional" title="Hablemos" />
-          <p className="lead">¿Quieres hablar de una evaluación, una colaboración técnica o un proyecto de seguridad?</p>
+          <p className="lead">Si buscas un perfil técnico especializado en seguridad ofensiva, estaré encantado de conocerte.</p>
           <SocialLinks section="contacto" />
           <PortfolioContact enabled={contactEnabled} track={(target) => record("contact", "contacto", target)} />
         </section>
