@@ -24,7 +24,7 @@ const halfFrustum = new Vector3(...cameraPosition).length() * Math.tan(fov * Mat
 // Keep the full case and caps inside the shorter orthographic axis, at any
 // orientation. Centering the actual mesh bounds avoids a drifting pivot.
 export function keyboardScale(aspect: number) {
-  return .96 * halfFrustum / radius * Math.min(aspect, 1);
+  return .99 * halfFrustum / radius * Math.min(aspect, 1);
 }
 
 const uniform = (size: number): Vec3 => [size, size, size];

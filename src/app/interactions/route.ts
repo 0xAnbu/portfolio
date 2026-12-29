@@ -232,37 +232,49 @@ const privateRedirect = (cookie?: string) => {
   return new Response(null, { status: 303, headers });
 };
 
-function loginForm(error = false, retry?: number) {
-  const response = document(`<section><h2>Acceso de administración</h2>
-    ${error ? '<p role="alert">No se pudo iniciar sesión.</p>' : ""}
-    <form method="post" action="/interactions"><input type="hidden" name="kind" value="login">
-    <label>Clave de administración<input name="key" type="password" maxlength="512" autocomplete="current-password" required></label>
-    <button type="submit">Entrar</button></form></section>`, retry === undefined ? 401 : 429);
-  if (retry !== undefined) response.headers.set("Retry-After", String(retry));
-  return response;
-}
-
 function unavailable() {
   console.error("No se pudo acceder al panel de interacciones.");
   return document('<p role="alert">El panel no está disponible. Inténtalo más tarde.</p>', 503);
 }
 
-export async function HEAD(request: Request) {
-  const context = requestContext(request.headers);
-  if (!context?.secure || !dashboardEnabled()) return new Response(null, { status: 404, headers: baseHeaders });
-  try {
-    const session = await dashboardSession(request.headers);
-    return new Response(null, { status: session ? 200 : 401, headers: baseHeaders });
-  } catch {
-    return new Response(null, { status: 503, headers: baseHeaders });
+async function verifiedSession(headers: Headers) {
+  try { return await dashboardSession(headers); }
+  catch {
+    console.error("No se pudo verificar la sesión de interacciones.");
+    return null;
   }
 }
 
+export async function HEAD(request: Request) {
+  const context = requestContext(request.headers);
+  if (!context?.secure || !dashboardEnabled() || new URL(request.url).searchParams.has("q")) {
+    return new Response(null, { status: 404, headers: baseHeaders });
+  }
+  const session = await verifiedSession(request.headers);
+  return new Response(null, { status: session ? 200 : 404, headers: baseHeaders });
+}
+
 export async function GET(request: Request) {
-  if (!requestContext(request.headers)?.secure || !dashboardEnabled()) return notFound();
+  const context = requestContext(request.headers);
+  if (!context?.secure || !dashboardEnabled()) return notFound();
+  const keys = new URL(request.url).searchParams.getAll("q");
+  if (keys.length) {
+    try {
+      const retry = await consumeRateLimit("dashboard-login", context.ip, 8, 120, 5 * 60_000);
+      if (retry !== undefined) return notFound();
+      const token = keys.length === 1 && await beginDashboardSession(keys[0]);
+      if (!token) return notFound();
+      const previous = await dashboardSession(request.headers);
+      if (previous) await previous.revoke();
+      return privateRedirect(sessionCookie(token));
+    } catch {
+      return notFound();
+    }
+  }
+  const session = await verifiedSession(request.headers);
+  if (!session) return notFound();
   try {
-    const session = await dashboardSession(request.headers);
-    return session ? await renderDashboard(request, session.csrf) : loginForm();
+    return await renderDashboard(request, session.csrf);
   } catch {
     return unavailable();
   }
@@ -317,30 +329,19 @@ async function renderDashboard(request: Request, csrf: string) {
 
 export async function POST(request: Request) {
   const context = requestContext(request.headers);
-  if (!context?.secure || !dashboardEnabled()) return notFound();
-  if (!sameOrigin(request.headers, context.origin, true)) {
-    return document("<p>Origen no permitido.</p>", 403);
-  }
-  if (!/^application\/x-www-form-urlencoded\s*(?:;|$)/i.test(request.headers.get("content-type") ?? "")) {
-    return document("<p>Formato de solicitud no válido.</p>", 415);
-  }
-  const body = await boundedText(request, 8_192);
-  if ("status" in body) return document("<p>Solicitud no válida.</p>", body.status);
-  const form = new URLSearchParams(body.text);
+  if (!context?.secure || !dashboardEnabled() || new URL(request.url).searchParams.has("q")) return notFound();
+  const session = await verifiedSession(request.headers);
+  if (!session) return notFound();
   try {
-    if (form.get("kind") === "login") {
-      const retry = await consumeRateLimit("dashboard-login", context.ip, 8, 120, 5 * 60_000);
-      if (retry !== undefined) return loginForm(true, retry);
-      const token = await beginDashboardSession(form.get("key") ?? "");
-      if (!token) return loginForm(true);
-      // Reauthentication replaces any existing session for this browser.
-      const previous = await dashboardSession(request.headers);
-      if (previous) await previous.revoke();
-      return privateRedirect(sessionCookie(token));
+    if (!sameOrigin(request.headers, context.origin, true)) {
+      return document("<p>Origen no permitido.</p>", 403);
     }
-
-    const session = await dashboardSession(request.headers);
-    if (!session) return notFound();
+    if (!/^application\/x-www-form-urlencoded\s*(?:;|$)/i.test(request.headers.get("content-type") ?? "")) {
+      return document("<p>Formato de solicitud no válido.</p>", 415);
+    }
+    const body = await boundedText(request, 8_192);
+    if ("status" in body) return document("<p>Solicitud no válida.</p>", body.status);
+    const form = new URLSearchParams(body.text);
     const proof = form.get("csrf");
     if (!proof || !/^[0-9a-f]{64}$/.test(proof) || !safeEqual(proof, session.csrf)) {
       return document("<p>Solicitud no autorizada.</p>", 403);

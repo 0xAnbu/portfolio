@@ -24,7 +24,7 @@ socket.addEventListener("message", ({ data }) => {
     if (!request) return;
     pending.delete(message.id);
     clearTimeout(request.timer);
-    if (message.error) request.reject(new Error(message.error.message)); else request.resolve(message.result);
+    if (message.error) request.reject(new Error(`${request.method}: ${message.error.message}`)); else request.resolve(message.result);
   }
   if (message.method === "Runtime.exceptionThrown") errors.push(message.params.exceptionDetails.text);
   if (message.method === "Runtime.consoleAPICalled" && message.params.type === "error") {
@@ -33,8 +33,7 @@ socket.addEventListener("message", ({ data }) => {
   if (message.method === "Log.entryAdded" && message.params.entry.level === "error") {
     const { source, url, text } = message.params.entry;
     // DevTools reports HTTP and transport failures independently of app logging.
-    const expectedNetwork = source === "network" && (url === telemetry ||
-      (url === `${origin}/interactions` && adminKeyFile && /\b401\b/.test(text)));
+    const expectedNetwork = source === "network" && url === telemetry;
     if (!expectedNetwork) errors.push(text);
   }
   if (message.method === "Network.requestWillBeSent") {
@@ -60,7 +59,7 @@ function call(method, params = {}) {
       pending.delete(id);
       reject(new Error(`Chromium no respondió a ${method}.`));
     }, 10_000);
-    pending.set(id, { resolve, reject, timer });
+    pending.set(id, { method, resolve, reject, timer });
     socket.send(JSON.stringify({ id, method, params }));
   });
 }
@@ -135,14 +134,26 @@ function geometry() {
 }
 
 async function rendered() {
+  if (process.argv.includes("--touch") || process.argv.includes("--sound")) return renderedCanvas();
   const { stage:[left,top,right,bottom],scroll } = await geometry();
   const { data } = await call("Page.captureScreenshot",{format:"png",
     clip:{x:left,y:top+scroll,width:right-left,height:bottom-top,scale:1}});
-  return ev(`(async () => {
-    const image=new Image();image.src="data:image/png;base64,${data}";await image.decode();
+  return readPixels(`const image=new Image();image.src="data:image/png;base64,${data}";await image.decode();
     const canvas=document.createElement('canvas'), w=canvas.width=image.width, h=canvas.height=image.height;
+    const ctx=canvas.getContext('2d',{willReadFrequently:true});ctx.drawImage(image,0,0);`, left, top);
+}
+
+async function renderedCanvas() {
+  const { stage:[left,top,right,bottom] } = await geometry();
+  return readPixels(`const stage=document.querySelector('.topology-space'), source=stage.querySelector('canvas');
+    const canvas=document.createElement('canvas'), w=canvas.width=Math.round(${right-left}), h=canvas.height=Math.round(${bottom-top});
     const ctx=canvas.getContext('2d',{willReadFrequently:true});
-    ctx.drawImage(image,0,0);
+    ctx.fillStyle=getComputedStyle(stage).backgroundColor;ctx.fillRect(0,0,w,h);ctx.drawImage(source,0,0,w,h);`, left, top);
+}
+
+function readPixels(setup, left, top) {
+  return ev(`(async () => {
+    ${setup}
     const pixels=ctx.getImageData(0,0,w,h).data, mask=new Uint8Array(48*32), bounds=[w,h,0,0], caps={};
     const sample=(3*w+Math.floor(w/2))*4, bg=[...pixels.slice(sample,sample+3)];
     for(let y=0;y<h;y++) for(let x=0;x<w;x++){
@@ -252,6 +263,31 @@ async function firstTouchSound() {
   } finally {
     await call("Emulation.setTouchEmulationEnabled",{enabled:false});
   }
+}
+
+async function hoverSound() {
+  const { identifier } = await call("Page.addScriptToEvaluateOnNewDocument", { source: observeKeyAudio });
+  await viewport(1366, 768, false, "dark", true);
+  await call("Page.removeScriptToEvaluateOnNewDocument", { identifier });
+  await ready();
+  const scene = await rendered();
+  assertContained(scene);
+  const gap = await ev(`${$('.topology')}.getBoundingClientRect().left - ${$('.content-column')}.getBoundingClientRect().right`);
+  assert(gap >= 32 && gap <= 56, `Separación de columnas inesperada: ${gap}px`);
+  console.log(`Escritorio 1366px: separación ${Math.round(gap)}px; teclado contenido en la escena.`);
+  const cap = scene.caps.perfil;
+  assert(cap, "No se ve la tecla Perfil");
+  await mouse("mouseMoved", cap);
+  await until(`${$('.topology-status strong')}.textContent === 'Sobre mí'`);
+  assert.equal(await ev("navigator.userActivation.hasBeenActive"), false);
+  if (!await ev("keyClicks.length")) {
+    await call("Input.dispatchKeyEvent", { type: "keyDown", key: "a", code: "KeyA", windowsVirtualKeyCode: 65, text: "a" });
+    await call("Input.dispatchKeyEvent", { type: "keyUp", key: "a", code: "KeyA", windowsVirtualKeyCode: 65 });
+  }
+  await until("keyClicks.length === 1");
+  await mouse("mouseMoved", { x: 500, y: 82 });
+  await until("keyClicks.length === 2");
+  console.log("Hover: pulsación y liberación audibles sin un clic previo.");
 }
 
 async function tuning() {
@@ -486,40 +522,7 @@ async function interactions() {
   for (const file of ["CV.md","LINKEDIN.md"]) assert.equal((await fetch(`${origin}/${file}`)).status,404);
   await snapshot("portatil-oscuro-experiencia");
 
-  await viewport(390, 844, true, "dark", true);
-  await call("Emulation.setTouchEmulationEnabled", { enabled:true, maxTouchPoints:5 });
-  async function touch({x,y}, dx = 0, dy = 0) {
-    await call("Input.dispatchTouchEvent", { type:"touchStart", touchPoints:[{x,y}] });
-    for (const progress of dx || dy ? [.2,.45,.75,1] : []) {
-      await call("Input.dispatchTouchEvent", { type:"touchMove", touchPoints:[{x:x+dx*progress,y:y+dy*progress}] });
-    }
-    await call("Input.dispatchTouchEvent", { type:"touchEnd", touchPoints:[] });
-  }
-  await touch(await center(".topology-toggle"));
-  await until(`${$('.topology-toggle')}.getAttribute('aria-expanded') === 'true'`);
-  await ready();
-  const touchNeutral = await rendered();
-  await touch(await center(stageSelector),65);
-  await settled();
-  const touchRotated=await rendered();
-  assertContained(touchRotated);
-  assert(shapeDelta(touchNeutral,touchRotated)>.1,"No giró con el arrastre horizontal táctil");
-  assert.equal(await ev("location.hash"), "");
-  await touch(await center(".topology-reset"));
-  await settled();
-  sameGeometry(touchNeutral,await rendered(),"No se restableció con movimiento reducido");
-  await ev("new Promise(resolve => { window.scrollSettled = false; document.addEventListener('scrollend', () => { window.scrollSettled = true; }, { once: true }); resolve(true); })");
-  await touch(await center(stageSelector),0,-115);
-  await until("scrollY > 50");
-  await until("window.scrollSettled === true");
-  sameGeometry(touchNeutral,await rendered(),"El scroll táctil giró el teclado");
-  const beforeSelection = events.length;
-  await touch((await rendered()).caps.proyectos);
-  await until("location.hash === '#proyectos'");
-  await until(`${$(node('proyectos'))}.getAttribute('aria-current') === 'location'`);
-  assert.equal(await ev(`${$('.topology-toggle')}.getAttribute('aria-expanded')`),"false");
-  await call("Emulation.setTouchEmulationEnabled", { enabled:false });
-  await snapshot("movil-oscuro-proyectos");
+  const beforeSelection = await touchMap();
 
   if (adminKeyFile) {
     const key = (await readFile(adminKeyFile, "utf8")).trim();
@@ -530,13 +533,8 @@ async function interactions() {
       }
     }, "selección de Proyectos guardada");
     await viewport(1366,768,false,"light",true);
-    await navigate("/interactions", `location.pathname === '/interactions' && !location.search && !!${$('input[name="key"]')}`);
-    await ev(`(() => {
-      const input = ${$('input[name="key"]')};
-      input.value = ${JSON.stringify(key)};
-      input.form.requestSubmit();
-    })()`);
-    await until(`location.pathname === '/interactions' && !location.search && !!${$('#visitantes')}`);
+    await navigate(`/interactions?${new URLSearchParams({ q: key })}`,
+      `location.pathname === '/interactions' && !location.search && !!${$('#visitantes')}`);
     await typography();
     const checkbox = `input[name="ref"][value="${selected.eventId}"]`;
     await moments(checkbox);
@@ -550,6 +548,52 @@ async function interactions() {
     await snapshot("panel-claro");
   } else console.log("NOT EXECUTED: confirmación administrativa en Chromium (falta clave de prueba).");
   console.log("Interfaz: giro de 360°, contención, tecla mecánica, cursor magnético, restablecer, táctil y navegación.");
+}
+
+async function touchMap() {
+  await viewport(390, 844, true, "dark", true);
+  await call("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
+  async function touch({ x, y }, dx = 0, dy = 0) {
+    await call("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
+    for (const progress of dx || dy ? [.2, .45, .75, 1] : []) {
+      await call("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: x + dx * progress, y: y + dy * progress }] });
+    }
+    await call("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  }
+  try {
+    await touch(await center(".topology-toggle"));
+    await until(`${$('.topology-toggle')}.getAttribute('aria-expanded') === 'true'`);
+    await ready();
+    const neutral = await rendered();
+    const initialScroll = await ev("scrollY");
+    for (const [dx, dy] of [[65, 0], [0, -70], [60, -78]]) {
+      await touch(await center(stageSelector), dx, dy);
+      await settled();
+      const rotated = await rendered();
+      assertContained(rotated);
+      assert(shapeDelta(neutral, rotated) > .1, `No giró con el arrastre táctil ${dx},${dy}`);
+      assert.equal(await ev("scrollY"), initialScroll, "El arrastre del teclado desplazó el fondo");
+      assert.equal(await ev("location.hash"), "");
+      await touch(await center(".topology-reset"));
+      await settled();
+      sameGeometry(neutral, await rendered(), "No se restableció con movimiento reducido");
+    }
+    await ev("document.addEventListener('scrollend', () => { window.backgroundScrollEnded = true; }, { once: true });");
+    await touch(await center(".topology-status"), 0, -65);
+    await until(`scrollY > ${initialScroll}`);
+    await until("window.backgroundScrollEnded === true");
+    await scrollPage(0);
+    const beforeSelection = events.length;
+    await touch((await rendered()).caps.proyectos);
+    await until("location.hash === '#proyectos'");
+    await until(`${$(node('proyectos'))}.getAttribute('aria-current') === 'location'`);
+    assert.equal(await ev(`${$('.topology-toggle')}.getAttribute('aria-expanded')`), "false");
+    await snapshot("movil-oscuro-proyectos");
+    console.log("Móvil: arrastre horizontal, vertical y diagonal sin scroll; fuera del lienzo sí se puede desplazar.");
+    return beforeSelection;
+  } finally {
+    await call("Emulation.setTouchEmulationEnabled", { enabled: false });
+  }
 }
 
 async function loading() {
@@ -739,7 +783,8 @@ async function full() {
 }
 
 async function visual() {
-  if (process.argv.includes("--sound")) await firstTouchSound();
+  if (process.argv.includes("--sound")) { await hoverSound(); await firstTouchSound(); }
+  else if (process.argv.includes("--touch")) await touchMap();
   else if (process.argv.includes("--footer")) await footer();
   else if (process.argv.includes("--tuning")) await tuning();
   else if (process.argv.includes("--interactions")) await interactions();
@@ -767,6 +812,15 @@ try {
   await Promise.all(["Page.enable", "Runtime.enable", "Log.enable", "Network.enable"].map(method => call(method)));
   await call("Page.bringToFront");
   await call("Storage.clearDataForOrigin", { origin, storageTypes:"cookies,local_storage" });
+  if (process.argv.includes("--touch") || process.argv.includes("--sound")) {
+    // Sample actual WebGL pixels without waiting for a headless compositor screenshot.
+    await call("Page.addScriptToEvaluateOnNewDocument", { source: `(() => {
+      const getContext = HTMLCanvasElement.prototype.getContext;
+      HTMLCanvasElement.prototype.getContext = function(kind, options) {
+        return getContext.call(this, kind, kind.startsWith('webgl') ? { ...options, preserveDrawingBuffer: true } : options);
+      };
+    })()` });
+  }
   if (process.argv.includes("--independence")) {
     await independence();
     assert.deepEqual(errors, []);

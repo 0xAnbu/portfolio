@@ -43,7 +43,7 @@ svg { flex: none; vertical-align: middle; }
 .theme-switch:hover { color: var(--highlight); border-color: var(--highlight); }
 .theme-sun, [data-theme="dark"] .theme-moon { display: none; }
 [data-theme="dark"] .theme-sun { display: block; }
-.site-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(320px, .84fr); grid-template-areas: "content topology"; align-items: start; gap: clamp(2rem, 5vw, 6rem); }
+.site-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(320px, .84fr); grid-template-areas: "content topology"; align-items: start; gap: clamp(1.5rem, 3.5vw, 4rem); }
 .content-column { grid-area: content; min-width: 0; }
 .hero { min-height: min(760px, calc(100svh - var(--nav-height))); display: flex; flex-direction: column; justify-content: center; align-items: flex-start; padding-block: 4rem 2rem; }
 .hero h1 { font-size: clamp(4.05rem, 7.55vw, 7.8rem); line-height: .87; letter-spacing: -.091em; font-weight: 790; margin-left: -.064em; }
@@ -71,8 +71,8 @@ svg { flex: none; vertical-align: middle; }
 .topology-reset:hover { border-color: var(--highlight); color: var(--highlight); }
 .eyebrow { color: var(--muted); text-transform: uppercase; }
 .topology-toggle { display: none; }
-.topology-space { position: relative; isolation: isolate; width: min(100%, 30rem); aspect-ratio: 3 / 2; min-height: 12.5rem; margin: .55rem auto; border-radius: .45rem; background: var(--panel-alt); }
-.topology-live { position: absolute; inset: 0; touch-action: pan-y pinch-zoom; user-select: none; cursor: grab; }
+.topology-space { position: relative; isolation: isolate; width: min(100%, 31rem); aspect-ratio: 3 / 2; min-height: 12.5rem; margin: .55rem auto; border-radius: .45rem; background: var(--panel-alt); }
+.topology-live { position: absolute; inset: 0; touch-action: pinch-zoom; user-select: none; cursor: grab; }
 .topology-live:active { cursor: grabbing; }
 .topology-space:not([data-scene="ready"]) .topology-live { visibility: hidden; }
 .topology-loader { position: absolute; inset: 0; display: grid; place-content: center; justify-items: center; gap: .75rem; color: var(--muted); font-weight: 650; }

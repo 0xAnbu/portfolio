@@ -150,10 +150,7 @@ async function login() {
 
 
 function authenticate(proof, headers = {}) {
-  return request("/interactions", {
-    method: "POST", headers: { Origin: browserOrigin, ...headers },
-    body: new URLSearchParams({ kind: "login", key: proof }),
-  });
+  return request(`/interactions?${new URLSearchParams({ q: proof })}`, { headers });
 }
 async function panel(path = "") {
   const response = await request(`/interactions${path}`, { headers: { Cookie: admin } });
@@ -202,11 +199,15 @@ try {
   assert.match(migrate("migrate-sqlite.mjs", [dbPath]), /no se modificaron datos/);
   await start();
   const unauthenticated = await request("/interactions", { headers: { "X-Portfolio-Dashboard": "1" } });
-  assertPrivate(unauthenticated, 401);
-  assert.doesNotMatch(await unauthenticated.text(), /Legacy visible|Histórico de eventos/);
-  assertPrivate(await request("/interactions?q=invalid"), 401);
-  assertPrivate(await request("/interactions", { method: "HEAD" }), 401);
-  assertPrivate(await authenticate("invalid", { Origin: "https://example.net" }), 403);
+  assertPrivate(unauthenticated, 404);
+  assert.doesNotMatch(await unauthenticated.text(), /Legacy visible|Histórico de eventos|Acceso de administración/);
+  assertPrivate(await request("/interactions?q=invalid"), 404);
+  assertPrivate(await request("/interactions", { method: "HEAD" }), 404);
+  assertPrivate(await request(`/interactions?q=${key}&q=${key}`), 404);
+  assertPrivate(await request(`/interactions?q=${key}`, { method: "HEAD" }), 404);
+  assertPrivate(await request("/interactions", {
+    method: "POST", headers: { Origin: origin }, body: new URLSearchParams({ kind: "login", key }),
+  }), 404);
   assertPrivate(await request("/interactions/no-existe"), 404);
   assert.equal((await request("/api/interactions")).status, 405);
   const theme = { type: "theme", target: "oscuro" };
@@ -266,13 +267,13 @@ try {
   const isolation = await capture(isolated, { cookie: httpVisitor, source: alternateOrigin, headers: proxyHeaders });
   const isolatedVisitor = visitorCookie(isolation);
   assert.notEqual(uuid(isolatedVisitor), uuid(httpVisitor), "HTTPS no debe aceptar la cookie de visitante HTTP");
-  const insecureLogin = await authenticate(key, { ...insecure, Origin: `http://${alternateHost}` });
+  const insecureLogin = await authenticate(key, insecure);
   assertPrivate(insecureLogin, 404);
   assert.equal(insecureLogin.headers.get("set-cookie"), null);
   const insecureHome = await pageLoad({ cookie: httpVisitor, headers: insecure });
   assert.equal(insecureHome.headers.get("set-cookie"), null);
-  assertPrivate(await request("/interactions", { headers: proxyHeaders }), 401);
-  const remoteLogin = await authenticate(key, { ...proxyHeaders, Origin: "null", "Sec-Fetch-Site": "same-origin" });
+  assertPrivate(await request("/interactions", { headers: proxyHeaders }), 404);
+  const remoteLogin = await authenticate(key, proxyHeaders);
   assertPrivate(remoteLogin, 303);
   const remoteCookie = remoteLogin.headers.get("set-cookie").split(";", 1)[0];
   const remotePanel = await request("/interactions", { headers: { ...proxyHeaders, Cookie: remoteCookie } });
@@ -335,35 +336,37 @@ try {
   const logout = await adminPost([["kind", "logout"]]);
   assertPrivate(logout, 303);
   assert.match(logout.headers.get("set-cookie"), /Max-Age=0/);
-  assertPrivate(await request("/interactions", { headers: { Cookie: admin } }), 401);
+  assertPrivate(await request("/interactions", { headers: { Cookie: admin } }), 404);
   await login();
   assert.match(html, /Legacy visible/);
   await remove("all");
   await stop();
   logs = "";
-  await start();
+  await start("127.0.0.1");
   // La sesión y el borrado se observan después de reiniciar el proceso.
   html = await panel();
   assert.doesNotMatch(html, /data-visitor=|Legacy visible|ai-gate/);
   await postgres.query("UPDATE interaction_sessions SET expires_at = now() - INTERVAL '1 second'");
-  assertPrivate(await request("/interactions", { headers: { Cookie: admin } }), 401);
-  // El límite de autenticación no se reinicia al arrancar otra instancia.
-  let limited;
-  for (let attempt = 0; attempt < 9; attempt++) {
-    limited = await authenticate("invalid");
-    if (limited.status === 429) break;
-    assertPrivate(limited, 401);
-  }
-  assertPrivate(limited, 429);
+  assertPrivate(await request("/interactions", { headers: { Cookie: admin } }), 404);
+  // El límite de autenticación no se distingue de un 404 y sobrevive al reinicio.
+  const attacker = { "X-Real-IP": "198.51.100.91" };
+  for (let attempt = 0; attempt < 8; attempt++) assertPrivate(await authenticate("invalid", attacker), 404);
+  assertPrivate(await authenticate(key, attacker), 404);
+  assertPrivate(await authenticate(key, { "X-Real-IP": "198.51.100.92" }), 303);
   await stop();
   logs = "";
-  await start();
-  assertPrivate(await authenticate(key), 429);
+  await start("127.0.0.1");
+  assertPrivate(await authenticate(key, attacker), 404);
   await stop();
   logs = "";
   await start("", "postgresql://127.0.0.1:1/portfolio_test_unavailable");
   assert.match((await pageLoad()).html, /Javier Palacios/);
   assert.equal((await capture({ type: "visit" })).status, 503);
+  assertPrivate(await authenticate(key), 404);
+  const forged = { Cookie: `__Host-portfolio-interactions=${"0".repeat(64)}` };
+  for (const method of ["GET", "HEAD", "POST"]) {
+    assertPrivate(await request("/interactions", { method, headers: forged }), 404);
+  }
   console.log(`Interacciones (${dev ? "dev" : "producción"}): HTML sin escritura, HTTP/HTTPS, sesión revocable, CSRF, privacidad, UUID, rate limit, concurrencia, migración, filtros, borrado y reinicio verificados.`);
 } finally {
   await stop();

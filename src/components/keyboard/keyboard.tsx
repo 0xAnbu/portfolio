@@ -209,7 +209,6 @@ export default function Keyboard({ active, resetRef, onStatus, onPreview, onChoo
     const dx = event.clientX - held.x, dy = event.clientY - held.y;
     if (!held.moved) {
       if (Math.hypot(dx, dy) < 8) return;
-      if (event.pointerType === "touch" && Math.abs(dy) > Math.abs(dx)) { finish(); return; }
       held.moved = true;
       animation.current?.kill();
       animation.current = null;
