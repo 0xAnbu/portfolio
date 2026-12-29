@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
 import next from "next";
@@ -6,13 +7,21 @@ import {
   DASHBOARD_CSRF_HEADER,
   DASHBOARD_HEADER,
   DASHBOARD_HEADERS,
+  SITE_ORIGIN_HEADER,
+  SECURE_COOKIES_HEADER,
+  analyticsBlocked,
   createDashboardAccess,
+  createRateLimit,
   normalizeIp,
   portfolioOrigin,
+  telemetryUserAgent,
   trustedProxyIp,
+  visitorCookie,
+  visitorFromRequest,
 } from "./src/lib/portfolio-telemetry-ingress.mjs";
 import { openTelemetry } from "./src/lib/portfolio-telemetry-init.mjs";
-import { maintainTelemetry } from "./src/lib/portfolio-telemetry-store.ts";
+import { externalReferrer } from "./src/lib/portfolio-telemetry-events.ts";
+import { maintainTelemetry, saveEvent } from "./src/lib/portfolio-telemetry-store.ts";
 
 const dev = process.argv.includes("--dev");
 const portText = process.env.PORT || "3000";
@@ -67,21 +76,67 @@ function notFound(res) {
   res.end("No encontrado");
 }
 
+const loopbackHosts = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
+function siteUrl(host, forwardedProtocol) {
+  if (!host || !/^(?:\[[\da-f:.]+\]|[a-z\d.-]+)(?::\d+)?$/i.test(host)) return;
+  return URL.parse(`${forwardedProtocol === "https" ? "https" : "http"}://${host}`);
+}
+
+const allowVisit = createRateLimit(90, 2_400, 60_000);
+
+function trackPageLoad(req, res, origin, ip) {
+  const headers = { get(name) {
+    const value = req.headers[name];
+    return typeof value === "string" ? value : null;
+  } };
+  if (analyticsBlocked(headers) || !allowVisit(ip)) return;
+  const currentVisitor = visitorFromRequest(headers);
+  const visitorUuid = currentVisitor ?? randomUUID();
+  if (!currentVisitor) res.setHeader("Set-Cookie", visitorCookie(headers, visitorUuid));
+
+  const occurredAt = Date.now();
+  res.once("finish", () => {
+    if (res.statusCode !== 200) return;
+    try {
+      saveEvent({
+        eventId: randomUUID(), visitorUuid, occurredAt, ip, type: "visit", path: "/", section: null, target: null,
+        userAgent: telemetryUserAgent(headers.get("user-agent")), referer: externalReferrer(headers.get("referer"), origin),
+      });
+    } catch (error) {
+      console.error("No se pudo registrar la carga del portfolio:", error);
+    }
+  });
+}
+
 server.on("request", (req, res) => {
   const peer = normalizeIp(req.socket.remoteAddress);
   const realIp = req.headers["x-real-ip"];
-  const ip = peer && peer === proxyIp && typeof realIp === "string" ? normalizeIp(realIp) ?? peer : peer;
+  const behindProxy = Boolean(peer && peer === proxyIp);
+  const ip = behindProxy && typeof realIp === "string" ? normalizeIp(realIp) ?? peer : peer;
   delete req.headers[CLIENT_IP_HEADER];
   if (ip) req.headers[CLIENT_IP_HEADER] = ip;
+  // Neither the browser's Origin nor client-supplied forwarding headers
+  // define the destination we trust. The TLS proxy preserves Host.
+  delete req.headers[SITE_ORIGIN_HEADER];
+  delete req.headers[SECURE_COOKIES_HEADER];
+  const site = siteUrl(req.headers.host, behindProxy ? req.headers["x-forwarded-proto"] : undefined);
+  const useSecureCookies = site && (site.protocol === "https:" ||
+    (loopbackHosts.has(site.hostname) && (ip === "127.0.0.1" || ip === "::1")));
+  if (site) req.headers[SITE_ORIGIN_HEADER] = site.origin;
+  if (useSecureCookies) {
+    req.headers[SECURE_COOKIES_HEADER] = "1";
+    res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
+  }
   delete req.headers[DASHBOARD_HEADER];
   delete req.headers[DASHBOARD_CSRF_HEADER];
-  const csrf = dashboard.csrf(req.headers.cookie);
+  const csrf = useSecureCookies ? dashboard.csrf(req.headers.cookie) : undefined;
   if (csrf) req.headers[DASHBOARD_HEADER] = "1";
 
   const privateRoute = dashboardUrl(req.url);
   if (privateRoute) {
     protectDashboardResponse(res);
-    if (!privateRoute.exact || !["GET", "HEAD", "POST"].includes(req.method)) return notFound(res);
+    if (!useSecureCookies || !privateRoute.exact || !["GET", "HEAD", "POST"].includes(req.method)) return notFound(res);
     const { url } = privateRoute;
     const keys = url.searchParams.getAll("q");
     if (keys.length) {
@@ -96,6 +151,13 @@ server.on("request", (req, res) => {
     if (!csrf) return notFound(res);
     req.headers[DASHBOARD_CSRF_HEADER] = csrf;
     req.url = `/interactions${url.search}`;
+  }
+
+  if (site && ip && req.method === "GET" && (req.url === "/" || req.url?.startsWith("/?")) &&
+      req.headers.accept?.includes("text/html") &&
+      (!req.headers["sec-fetch-dest"] || req.headers["sec-fetch-dest"] === "document") &&
+      !req.headers["sec-purpose"] && req.headers.purpose !== "prefetch") {
+    trackPageLoad(req, res, site.origin, ip);
   }
 
   handle(req, res).catch(() => {

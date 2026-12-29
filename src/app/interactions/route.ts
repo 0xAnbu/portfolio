@@ -3,7 +3,7 @@ import { boundedText } from "@/lib/portfolio-telemetry-body";
 import {
   EVENT_TYPES, SECTIONS, isEventType, isSection, type EventType, type Section,
 } from "@/lib/portfolio-telemetry-events";
-import { DASHBOARD_CSRF_HEADER, DASHBOARD_HEADER, DASHBOARD_HEADERS, isUuid } from "@/lib/portfolio-telemetry-ingress.mjs";
+import { DASHBOARD_CSRF_HEADER, DASHBOARD_HEADER, DASHBOARD_HEADERS, isUuid, SITE_ORIGIN_HEADER } from "@/lib/portfolio-telemetry-ingress.mjs";
 import {
   DAY_MS, deleteEvents, EVENTS_PER_PAGE, getRetentionDays, readDashboard, SORTS,
   type DailyCounts, type Filters, type Removal, type StoredEvent, type VisitorRow, type VisitorSort,
@@ -284,9 +284,10 @@ export async function POST(request: Request) {
     return new Response("No encontrado", { status: 404, headers: DASHBOARD_HEADERS });
   }
   const source = request.headers.get("origin");
+  const origin = request.headers.get(SITE_ORIGIN_HEADER);
   const site = request.headers.get("sec-fetch-site");
   // A no-referrer navigation can carry Origin: null; require browser same-origin metadata and a session-bound token.
-  if (site === "cross-site" || (source !== process.env.PORTFOLIO_ORIGIN &&
+  if (!origin || site === "cross-site" || (source !== origin &&
       !((source === null || source === "null") && site === "same-origin"))) {
     return document("<p>Origen no permitido.</p>", 403);
   }

@@ -47,6 +47,6 @@ La referencia se analizó aparte; sus dependencias Spline, WASM y fuentes extern
 
 ## Comprobación dinámica
 
-Chromium con la compilación de producción, en escritorio (1440 × 1000), tableta (820 × 1180) y móvil (390 × 844 y 320 × 690). El recorrido por secciones y fichas, el cambio de tema, la privacidad y el acceso administrativo no produjeron peticiones HTTP(S) a terceros ni errores de página. Se observaron 52 respuestas 204 del colector en ese recorrido. En una prueba separada, el clic real en el enlace de GitHub de Contacto, con la navegación al destino bloqueada por el navegador de prueba, generó ambos eventos esperados.
+Chromium con la compilación de producción, en escritorio (1440 × 1000), tableta (820 × 1180) y móvil (390 × 844 y 320 × 690). El recorrido por secciones y fichas, el cambio de tema y el acceso administrativo no produjeron peticiones HTTP(S) a terceros ni errores de página. Se observaron 52 respuestas 204 del colector en ese recorrido. En una prueba separada, el clic real en el enlace de GitHub de Contacto, con la navegación al destino bloqueada por el navegador de prueba, generó ambos eventos esperados.
 
 El envío real a Resend y los servicios de red propios del despliegue (TLS, proxy o CDN) quedan fuera de esta comprobación local. Los enlaces de GitHub y de credenciales devolvieron 200 en la verificación directa; LinkedIn no permitió acceder al perfil completo durante la investigación.

@@ -13,7 +13,7 @@ type EventFields = {
   target: string | null; userAgent: string | null; referer: string | null;
 };
 export type StoredEvent = EventFields & { type: EventType; eventRef: string; visitorUuid: string | null };
-type IncomingEvent = EventFields & { type: ClientEventType; eventId: string; visitorUuid: string };
+type IncomingEvent = EventFields & { type: ClientEventType | "visit"; eventId: string; visitorUuid: string };
 type Store = { db: Database; insert: Statement; lastSeen: Statement; receipt: Statement; retentionDays: number };
 
 export const SORTS = ["ultima", "primera", "visitas", "acciones"] as const;

@@ -3,6 +3,7 @@ import { spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
+import { request as httpRequest } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -20,13 +21,18 @@ await probeClosed;
 const temporary = await mkdtemp(join(tmpdir(), "portfolio-interactions-"));
 const dbPath = join(temporary, "interactions.sqlite");
 const origin = `http://127.0.0.1:${port}`;
+const alternateHost = "portfolio.example.test";
+const alternateOrigin = `https://${alternateHost}`;
+const proxyHeaders = { Host: alternateHost, "X-Forwarded-Proto": "https" };
 const key = randomBytes(32).toString("hex");
 let child;
 let logs = "";
+let browserOrigin = origin;
 let admin = "", csrf = "";
 const agent = "Portfolio QA <b>HTML</b>";
 
 async function start(proxyIp = "") {
+  browserOrigin = proxyIp ? `https://127.0.0.1:${port}` : origin;
   child = spawn(process.execPath, ["server.mjs"], {
     cwd: dir,
     env: { ...process.env, NODE_ENV: "production", NEXT_TELEMETRY_DISABLED: "1", PORT: String(port), PORTFOLIO_HOST: "127.0.0.1",
@@ -48,7 +54,7 @@ async function start(proxyIp = "") {
     child.once("error", (error) => { clearTimeout(timer); reject(error); });
     child.once("exit", (code, signal) => {
       clearTimeout(timer);
-      reject(new Error(`El servidor terminó antes de iniciar: ${code ?? signal}.`));
+      reject(new Error(`El servidor terminó antes de iniciar: ${code ?? signal}.\n${logs.replaceAll(key, "<oculta>")}`));
     });
   });
 }
@@ -60,7 +66,34 @@ async function stop() {
   await exited;
 }
 
+async function requestViaProxy(path, options) {
+  // Node's fetch always sends the URL host. Use HTTP directly to model
+  // the public Host forwarded by a proxy to the loopback backend.
+  const body = options.body?.toString();
+  const headers = { ...options.headers };
+  if (body !== undefined) {
+    headers["Content-Length"] = Buffer.byteLength(body);
+    if (!headers["Content-Type"]) headers["Content-Type"] = "application/x-www-form-urlencoded";
+  }
+  const response = await new Promise((resolve, reject) => {
+    const req = httpRequest(origin + path, { method: options.method, headers, signal: AbortSignal.timeout(10_000) }, resolve);
+    req.once("error", reject);
+    req.end(body);
+  });
+  const chunks = [];
+  for await (const chunk of response) chunks.push(chunk);
+  const resultHeaders = new Headers();
+  for (let i = 0; i < response.rawHeaders.length; i += 2) {
+    resultHeaders.append(response.rawHeaders[i], response.rawHeaders[i + 1]);
+  }
+  return new Response(chunks.length ? Buffer.concat(chunks) : null, { status: response.statusCode, headers: resultHeaders });
+}
+
 function request(path, options) {
+  if (browserOrigin !== origin) {
+    options = { ...options, headers: { "X-Forwarded-Proto": "https", ...options?.headers } };
+  }
+  if (options?.headers?.Host) return requestViaProxy(path, options);
   return fetch(origin + path, { redirect: "manual", signal: AbortSignal.timeout(45_000), ...options });
 }
 
@@ -71,20 +104,27 @@ function assertPrivate(response, status) {
   assert.equal(response.headers.get("referrer-policy"), "no-referrer");
 }
 
-function capture(event, { cookie = "", ip = "198.51.100.71", source = origin, headers = {} } = {}) {
-  const body = "choice" in event ? event : { eventId: randomUUID(), ...event };
+function capture(event, { cookie = "", ip = "198.51.100.71", source = browserOrigin, headers = {} } = {}) {
+  const body = { eventId: randomUUID(), ...event };
   return request("/api/interactions", { method: "POST", headers: {
     "Content-Type": "application/json", Origin: source, Cookie: cookie, "User-Agent": agent,
     "X-Portfolio-Client-IP": "198.51.100.70", "X-Real-IP": ip, "X-Forwarded-For": "198.51.100.72", ...headers,
   }, body: JSON.stringify(body) });
 }
 
-async function enroll(cookie) {
-  const reply = await capture({ choice: "on" }, { cookie });
-  assert.equal(reply.status, 204);
-  const header = reply.headers.get("set-cookie");
-  if (cookie) { assert.equal(header, null); return cookie; }
-  assert.match(header, /^__Host-portfolio-visitor=[a-f0-9-]{36}; Path=[/]; HttpOnly; Secure; SameSite=Lax; Max-Age=7776000$/);
+async function pageLoad({ cookie = "", ip = "198.51.100.71", headers = {} } = {}) {
+  const reply = await request("/", { headers: {
+    Accept: "text/html", Cookie: cookie, "User-Agent": agent, "X-Real-IP": ip, ...headers,
+  } });
+  assert.equal(reply.status, 200);
+  return { headers: reply.headers, html: await reply.text() };
+}
+
+function visitorCookie(response, secure = true) {
+  const header = response.headers.get("set-cookie");
+  assert.match(header, secure
+    ? /^__Host-portfolio-visitor=[a-f0-9-]{36}; Path=[/]; HttpOnly; Secure; SameSite=Lax; Max-Age=7776000$/
+    : /^portfolio-visitor=[a-f0-9-]{36}; Path=[/]; HttpOnly; SameSite=Lax; Max-Age=7776000$/);
   return header.split(";", 1)[0];
 }
 
@@ -110,7 +150,7 @@ async function panel(path = "") {
 function adminPost(params, options = {}) {
   return request("/interactions", {
     method: "POST", headers: {
-      "Content-Type": "application/x-www-form-urlencoded", Origin: origin, Cookie: admin, ...options,
+      "Content-Type": "application/x-www-form-urlencoded", Origin: browserOrigin, Cookie: admin, ...options,
     }, body: new URLSearchParams([["csrf", csrf], ...params]),
   });
 }
@@ -145,21 +185,24 @@ try {
   assertPrivate(await request("/interactions?q=invalid"), 404);
   assertPrivate(await request("/interactions/no-existe"), 404);
   assert.equal((await request("/api/interactions")).status, 405);
-  assert.equal((await capture({ type: "visit" }, { source: "https://example.net" })).status, 403);
+  const theme = { type: "theme", target: "oscuro" };
+  assert.equal((await capture(theme, { source: "https://example.net" })).status, 403);
+  assert.equal((await capture(theme, { source: alternateOrigin, headers: proxyHeaders })).status, 403);
+  assert.equal((await capture(theme, { source: alternateOrigin,
+    headers: { "X-Portfolio-Site-Origin": alternateOrigin },
+  })).status, 403);
   assert.equal((await capture({ type: "project", target: "no-autorizado" })).status, 400);
-  assert.equal((await capture({ choice: "on" }, { headers: { "Sec-GPC": "1" } })).status, 403);
-  assert.equal((await capture({ type: "visit" })).headers.get("set-cookie"), null);
-  const a = await enroll(), b = await enroll();
+  assert.equal((await pageLoad({ headers: { "Sec-GPC": "1" } })).headers.get("set-cookie"), null);
+  assert.equal((await pageLoad({ headers: { "Sec-Purpose": "prefetch" } })).headers.get("set-cookie"), null);
+  assert.equal((await capture(theme)).headers.get("set-cookie"), null);
+  const a = visitorCookie(await pageLoad({ headers: { Referer: "https://example.org/a?omit=1" } }));
+  const b = visitorCookie(await pageLoad());
   assert.notEqual(a, b);
-  await enroll(a);
-  const first = { type: "visit", path: "/privacidad", referrer: "https://example.org/a?omit=1" };
+  assert.equal((await pageLoad({ cookie: a })).headers.get("set-cookie"), null);
   const drag = { type: "topology", section: "habilidades", target: "arrastre", eventId: randomUUID() };
   const project = { type: "project", section: "proyectos", target: "ai-gate", eventId: randomUUID() };
   const section1 = { type: "section", section: "proyectos", eventId: randomUUID() };
   const section2 = { ...section1, eventId: randomUUID() };
-  for (const [event, cookie] of [[first,a],[{ type:"visit" },a],[{ type:"visit" },b]]) {
-    assert.equal((await capture(event, { cookie })).status, 204);
-  }
   const concurrent = await Promise.all([drag, drag, project, section1, drag, section2, {type:"theme",target:"oscuro"}].map(event => capture(event, { cookie:a })));
   assert(concurrent.every(response => response.status === 204));
   assert.equal((await capture({ ...drag, eventId: randomUUID() }, { cookie: a, headers: { DNT: "1" } })).status, 204);
@@ -170,7 +213,7 @@ try {
     assert.equal(rows.length, 9);
     assert.equal(rows[0].visitor_uuid, null);
     assert(rows.slice(1).every(row => row.ip === "127.0.0.1"));
-    assert.equal(rows[1].path, "/privacidad");
+    assert.equal(rows[1].path, "/");
     assert.equal(rows[1].referer, "https://example.org");
     assert.equal(rows.filter(row => row.type === "topology").length, 1);
     db.prepare("UPDATE interactions SET occurred_at = occurred_at - 1860000 WHERE visitor_uuid = ?").run(uuid(a));
@@ -179,7 +222,38 @@ try {
   await stop();
   logs = "";
   await start("127.0.0.1");
-  assert.equal((await capture({ type:"visit" }, { cookie:a, ip:"203.0.113.8" })).status, 204);
+  // The trusted TLS proxy preserves Host when a different public name is used.
+  const alternateVisitor = visitorCookie(await pageLoad({ headers: proxyHeaders }));
+  assert.equal((await capture(theme, { source: origin, headers: proxyHeaders })).status, 403);
+  const insecure = { Host: alternateHost, "X-Forwarded-Proto": "http" };
+  const httpVisitor = visitorCookie(await pageLoad({ headers: insecure }), false);
+  const isolated = { type: "theme", target: "oscuro", eventId: randomUUID() };
+  assert.equal((await capture(isolated, { cookie: httpVisitor, source: alternateOrigin, headers: proxyHeaders })).status, 204);
+  const insecureLogin = await request(`/interactions?q=${key}`, { headers: insecure });
+  assertPrivate(insecureLogin, 404);
+  assert.equal(insecureLogin.headers.get("set-cookie"), null);
+  const home = await pageLoad({ cookie: httpVisitor, headers: insecure });
+  assert.match(home.html, /data-analytics="on"/);
+  assert.equal(home.headers.get("set-cookie"), null);
+  assertPrivate(await request("/interactions", { headers: proxyHeaders }), 404);
+  const remoteLogin = await request(`/interactions?q=${key}`, { headers: proxyHeaders });
+  assertPrivate(remoteLogin, 303);
+  const remoteCookie = remoteLogin.headers.get("set-cookie").split(";", 1)[0];
+  const remotePanel = await request("/interactions", { headers: { ...proxyHeaders, Cookie: remoteCookie } });
+  assertPrivate(remotePanel, 200);
+  const remoteHtml = await remotePanel.text();
+  assert(visitorRow(remoteHtml, uuid(alternateVisitor)), "La visita HTTPS no apareció en el panel");
+  assert(visitorRow(remoteHtml, uuid(httpVisitor)), "La visita HTTP no apareció en el panel");
+  assert(!remoteHtml.includes(isolated.eventId), "HTTPS no debe aceptar el UUID enviado en la cookie HTTP");
+  const remoteCsrf = remoteHtml.match(/name="csrf" value="([a-f0-9]{64})"/)[1];
+  for (const [source, status] of [[origin, 403], [alternateOrigin, 200]]) {
+    const review = await request("/interactions", { method: "POST",
+      headers: { ...proxyHeaders, Cookie: remoteCookie, Origin: source },
+      body: new URLSearchParams({ kind: "visitor", visitor: uuid(alternateVisitor), csrf: remoteCsrf }),
+    });
+    assertPrivate(review, status);
+  }
+  await pageLoad({ cookie: a, ip: "203.0.113.8" });
   let html = await login();
   assert(html.indexOf("Resumen por visitante") < html.indexOf("Histórico de eventos"));
   const row = visitorRow(html, uuid(a));
@@ -195,17 +269,14 @@ try {
   assertPrivate(await adminPost([["kind","all"]], { Cookie: "" }), 404);
   assertPrivate(await adminPost([["kind","all"]], { Origin: "https://example.net" }), 403);
   assertPrivate(await adminPost([["kind","all"]], { Origin: "null", "Sec-Fetch-Site": "cross-site" }), 403);
-  const badToken = await request("/interactions", { method:"POST", headers:{ Origin:origin, Cookie:admin },
+  const badToken = await request("/interactions", { method:"POST", headers:{ Origin:browserOrigin, Cookie:admin },
     body:new URLSearchParams({ kind:"all", csrf:"0".repeat(64), confirm:"yes" }) });
   assertPrivate(badToken, 403);
   assert.equal((await capture({type:"project",section:"proyectos",target:"inspector-g"}, {cookie:`${a}; ${admin}`})).status, 204);
   assert.doesNotMatch(await panel(), /inspector-g/);
-  const optedOut = await capture({ choice:"off" }, { cookie:b });
-  assert.match(optedOut.headers.get("set-cookie"), /Max-Age=0$/);
-  assert.equal((await capture({ type:"visit" })).headers.get("set-cookie"), null);
-  const c = await enroll();
+  assert.equal((await pageLoad({ cookie: admin })).headers.get("set-cookie"), null);
+  const c = visitorCookie(await pageLoad());
   assert.notEqual(c, b);
-  assert.equal((await capture({type:"visit"}, {cookie:c})).status, 204);
   assert.equal((await capture({type:"topology",section:"inicio",target:"mapa"}, {cookie:c,headers:{"Sec-GPC":"1"}})).status, 204);
   assert.match(visitorRow(await panel(), uuid(c)), /<td>1<[/]td><td>0<[/]td><td>0<[/]td>/);
 
@@ -220,7 +291,7 @@ try {
   assert.match(visitorRow(html, uuid(a)), /Proyectos<[/]dt><dd>0/);
   await remove("visitor", [["visitor",uuid(a)]]);
   assert.equal(visitorRow(await panel(),uuid(a)), undefined);
-  assert.equal((await capture({type:"visit"}, {cookie:a})).status, 204);
+  await pageLoad({ cookie: a });
   assert.match(visitorRow(await panel(),uuid(a)), /<td>1<[/]td><td>0<[/]td><td>0<[/]td>/);
   await remove("identified");
   html = await panel();
@@ -234,7 +305,7 @@ try {
   assert.doesNotMatch(html, /data-visitor=|Legacy visible|ai-gate/);
   for (let attempt = 0; attempt < 8; attempt++) assertPrivate(await request("/interactions?q=invalid"), 404);
   assertPrivate(await request(`/interactions?q=${key}`), 404);
-  console.log("Interacciones: migración, UUID, privacidad, sesión, IP, concurrencia, filtros, CSRF, borrado y reinicio verificados.");
+  console.log("Interacciones: primera carga HTTP/HTTPS, sesión, CSRF, UUID, IP, concurrencia, migración, filtros, borrado y reinicio verificados.");
 } finally {
   await stop();
   await rm(temporary, { recursive: true, force: true });

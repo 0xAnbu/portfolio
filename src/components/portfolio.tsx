@@ -1,12 +1,12 @@
 "use client";
 
-import { ArrowDown, ArrowDownRight, ArrowRight, ArrowUp, ArrowUpRight, ChevronDown, Github, Layers3, Linkedin, Moon, Shield, Sun } from "lucide-react";
+import { ArrowDown, ArrowDownRight, ArrowRight, ArrowUpRight, ChevronDown, Github, Layers3, Linkedin, Moon, Shield, Sun } from "lucide-react";
 import Image from "next/image";
 import { useTheme } from "next-themes";
 import { useEffect, useState, type ReactNode } from "react";
 import { bugBounty, credentials, education, jobs, profile, projects, sections, skills, type Section } from "@/data/portfolio";
 import PortfolioContact from "./portfolio-contact";
-import PageVisit, { record } from "./portfolio-events";
+import { record } from "./portfolio-events";
 import Topology from "./topology";
 
 function SectionHeading({ title, caption }: { title: string; caption: string }) {
@@ -139,7 +139,6 @@ export default function Portfolio({ contactEnabled }: { contactEnabled: boolean 
   const active = useActiveSection();
   const { resolvedTheme, setTheme } = useTheme();
   return <>
-    <PageVisit />
     <a className="skip-link" href="#contenido">Saltar al contenido</a>
     <header className="masthead">
       <div className="site-shell masthead-inner">
@@ -200,6 +199,6 @@ export default function Portfolio({ contactEnabled }: { contactEnabled: boolean 
         </section>
       </main>
     </div>
-    <footer className="site-footer"><div className="site-shell"><span>{profile.name} <span className="footer-handle">(0xAnbu)</span></span><a href="/privacidad" target="_blank" rel="noopener">Privacidad y analítica</a><a href="#inicio" onClick={() => record("navigation", "inicio")}>Volver arriba <ArrowUp size={15} aria-hidden="true" /></a></div></footer>
+    <footer className="site-footer"><p className="site-shell">© 2026 Javier Palacios. All rights reserved.</p></footer>
   </>;
 }

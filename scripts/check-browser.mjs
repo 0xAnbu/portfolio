@@ -7,7 +7,8 @@ import { setTimeout as delay } from "node:timers/promises";
 const origin = new URL(process.env.PORTFOLIO_TEST_URL ?? "http://localhost:19327").origin;
 const cdp = process.env.CHROMIUM_CDP ?? "http://127.0.0.1:19328";
 const output = process.env.PORTFOLIO_SCREENSHOTS;
-assert(["localhost", "127.0.0.1"].includes(new URL(origin).hostname), "Usa un servidor de prueba local aislado.");
+const lan = new URL(origin).hostname === "portfolio-http.test"; // Mapped to loopback by the test Chromium.
+assert(lan || ["localhost", "127.0.0.1"].includes(new URL(origin).hostname), "Usa un servidor de prueba local aislado.");
 const target = await (await fetch(`${cdp}/json/new?about:blank`, { method: "PUT" })).json();
 const socket = new WebSocket(target.webSocketDebuggerUrl);
 await once(socket, "open");
@@ -279,7 +280,7 @@ async function tuning() {
   }
   assert(maxGap > 17,`La estela no aumentó: ${maxGap.toFixed(1)} px`);
 
-  for (const selector of [".wordmark", ".hero .socials a", ".skill-choices button", ".project-card summary", ".site-footer a"]) {
+  for (const selector of [".wordmark", ".hero .socials a", ".skill-choices button", ".project-card summary", ".contact-section .socials a"]) {
     await moments(selector);
     const point = await center(selector);
     await mouse("mouseMoved",{x:point.x-9,y:point.y});
@@ -298,16 +299,20 @@ async function tuning() {
     if (href.startsWith("#")) assert.notEqual(target,"_blank",href);
     else { assert.equal(target,"_blank",href); assert(rel.split(" ").includes("noopener"),href); }
   }
-  await moments('.site-footer a[href="/privacidad"]');
-  await click('.site-footer a[href="/privacidad"]');
-  let privacyTab;
-  for (let attempt=0; !privacyTab && attempt<60; attempt++) {
+  const preview = ".project-preview a";
+  await moments(".project-card summary");
+  await click(".project-card summary");
+  await moments(preview);
+  const previewUrl = await ev(`${$(preview)}.href`);
+  await click(preview);
+  let previewTab;
+  for (let attempt=0; !previewTab && attempt<60; attempt++) {
     const tabs = await (await fetch(`${cdp}/json/list`)).json();
-    privacyTab = tabs.find(tab => tab.id !== target.id && tab.url === `${origin}/privacidad`);
-    if (!privacyTab) await delay(50);
+    previewTab = tabs.find(tab => tab.id !== target.id && tab.url === previewUrl);
+    if (!previewTab) await delay(50);
   }
-  assert(privacyTab,"Privacidad no abrió una pestaña independiente");
-  await fetch(`${cdp}/json/close/${privacyTab.id}`);
+  assert(previewTab,"La captura no abrió una pestaña independiente");
+  await fetch(`${cdp}/json/close/${previewTab.id}`);
   await call("Page.bringToFront");
   await until("!document.hidden && document.hasFocus()");
   assert.equal(await ev("location.pathname"),"/","El enlace sustituyó el portfolio");
@@ -356,15 +361,26 @@ async function tuning() {
   console.log("Cursor y enlaces, introducción sin efectos, tecla activa, altura, scroll suave y tecleo verificados.");
 }
 
+async function footer() {
+  await viewport(390, 844, true, "dark", true);
+  const footer = $(".site-footer");
+  assert.deepEqual(await ev(`[${footer}.textContent.trim(), ${footer}.querySelectorAll('a,button').length]`),
+    ["© 2026 Javier Palacios. All rights reserved.", 0]);
+  const { cookies } = await call("Network.getCookies", { urls: [origin] });
+  const visitor = lan ? "portfolio-visitor" : "__Host-portfolio-visitor";
+  const issued = cookies.find(cookie => cookie.name === visitor);
+  assert(issued?.secure === !lan && issued.httpOnly);
+  assert.equal(await ev("navigator.userActivation.hasBeenActive"), false);
+  assert.equal(await ev("document.documentElement.dataset.analytics"), "on");
+  await navigate("/", `!!${$('.site-footer')}`);
+  const returning = (await call("Network.getCookies", { urls: [origin] })).cookies.find(cookie => cookie.name === visitor);
+  assert(returning && returning.value === issued.value);
+  assert.equal(await ev("document.documentElement.scrollWidth"), 390, "El pie desborda en móvil");
+  console.log("Pie de página en texto plano y UUID de primera carga verificados en móvil, sin clics.");
+}
+
 async function interactions() {
   await viewport(1366, 768, false, "dark", false);
-  await navigate("/privacidad", `!!${$('.analytics-preference')}`);
-  await typography();
-  assert.equal(await ev("document.documentElement.dataset.analytics"), "off");
-  await moments(".analytics-preference button");
-  await click(".analytics-preference button");
-  await until("document.documentElement.dataset.analytics === 'on'");
-  await navigate("/", `!!${$('.masthead')}`);
   assert.equal(await ev("document.documentElement.dataset.analytics"), "on");
   await ready();
   await call("Emulation.setEmulatedMedia",{features:[{name:"prefers-color-scheme",value:"dark"},{name:"prefers-reduced-motion",value:"reduce"}]});
@@ -587,6 +603,7 @@ try {
   await Promise.all(["Page.enable", "Runtime.enable", "Log.enable", "Network.enable"].map(method => call(method)));
   await call("Storage.clearDataForOrigin", { origin, storageTypes:"cookies,local_storage" });
   if (process.argv.includes("--sound")) await firstTouchSound();
+  else if (process.argv.includes("--footer")) await footer();
   else if (process.argv.includes("--tuning")) await tuning();
   else {
     if (!process.argv.includes("--loading")) { await full(); await tuning(); await firstTouchSound(); }

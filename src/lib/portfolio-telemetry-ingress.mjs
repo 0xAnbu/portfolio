@@ -2,6 +2,8 @@ import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypt
 import { isIP } from "node:net";
 
 export const CLIENT_IP_HEADER = "x-portfolio-client-ip";
+export const SITE_ORIGIN_HEADER = "x-portfolio-site-origin";
+export const SECURE_COOKIES_HEADER = "x-portfolio-secure-cookies";
 export const DASHBOARD_HEADER = "x-portfolio-dashboard";
 export const DASHBOARD_CSRF_HEADER = "x-portfolio-dashboard-csrf";
 export const DASHBOARD_HEADERS = {
@@ -13,7 +15,8 @@ export const DASHBOARD_HEADERS = {
 };
 
 const SESSION_COOKIE = "__Host-portfolio-interactions";
-const VISITOR_COOKIE = "__Host-portfolio-visitor";
+const SECURE_VISITOR_COOKIE = "__Host-portfolio-visitor";
+const HTTP_VISITOR_COOKIE = "portfolio-visitor";
 const VISITOR_SECONDS = 90 * 86_400;
 const SESSION_SECONDS = 30 * 60;
 
@@ -22,15 +25,26 @@ export function isUuid(value) {
   return typeof value === "string" && /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/.test(value);
 }
 
-/** @param {string | null} cookie */
-export function visitorFromCookie(cookie) {
-  const value = /(?:^|;\s*)__Host-portfolio-visitor=([^;]*)(?:;|$)/.exec(cookie ?? "")?.[1];
+/** @param {{get(name: string): string | null}} headers */
+export function visitorFromRequest(headers) {
+  if (!headers.get(SITE_ORIGIN_HEADER)) return null;
+  const pattern = headers.get(SECURE_COOKIES_HEADER) === "1"
+    ? /(?:^|;\s*)__Host-portfolio-visitor=([^;]*)(?:;|$)/
+    : /(?:^|;\s*)portfolio-visitor=([^;]*)(?:;|$)/;
+  const value = pattern.exec(headers.get("cookie") ?? "")?.[1];
   return isUuid(value) ? value : null;
 }
 
-/** @param {string | null} visitor */
-export function visitorCookie(visitor) {
-  return `${VISITOR_COOKIE}=${visitor ?? ""}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${visitor ? VISITOR_SECONDS : 0}`;
+/** @param {{get(name: string): string | null}} headers @param {string} visitor */
+export function visitorCookie(headers, visitor) {
+  const secure = headers.get(SECURE_COOKIES_HEADER) === "1";
+  const name = secure ? SECURE_VISITOR_COOKIE : HTTP_VISITOR_COOKIE;
+  return `${name}=${visitor}; Path=/; HttpOnly;${secure ? " Secure;" : ""} SameSite=Lax; Max-Age=${VISITOR_SECONDS}`;
+}
+
+/** @param {string | null} value */
+export function telemetryUserAgent(value) {
+  return value?.slice(0, 384).replaceAll(/[\p{Cc}]/gu, "").trim() || null;
 }
 
 /** @param {{get(name: string): string | null}} headers */

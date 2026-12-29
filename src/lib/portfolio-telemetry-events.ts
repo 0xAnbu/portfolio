@@ -7,7 +7,7 @@ export const EVENT_TYPES = [
 export const SECTIONS = ["inicio", "perfil", "habilidades", "experiencia", "proyectos", "contacto"] as const;
 
 export type EventType = (typeof EVENT_TYPES)[number];
-export type ClientEventType = Exclude<EventType, "pageview">;
+export type ClientEventType = Exclude<EventType, "visit" | "pageview">;
 export type Section = (typeof SECTIONS)[number];
 
 const projects = ["ai-gate", "agentoffice", "inspector-g"];
@@ -20,7 +20,7 @@ const targets: Partial<Record<EventType, readonly string[]>> = {
   contact: ["linkedin", "github", "formulario", "enviado"],
 };
 
-const fields = ["eventId", "type", "section", "target", "path", "referrer"];
+const fields = ["eventId", "type", "section", "target", "path"];
 
 export function isEventType(value: unknown): value is EventType {
   return (EVENT_TYPES as readonly unknown[]).includes(value);
@@ -44,16 +44,15 @@ export function externalReferrer(value: string | null, origin: string): string |
   return null;
 }
 
-export function parseEvent(value: unknown, origin: string, referer: string | null) {
+export function parseEvent(value: unknown) {
   if (!value || typeof value !== "object" || Array.isArray(value) ||
       Object.keys(value).some((key) => !fields.includes(key))) return null;
-  const { eventId, type, section, target, path = "/", referrer } = value as Record<string, unknown>;
-  if (!isUuid(eventId) || !isEventType(type) || type === "pageview" ||
-      (section !== undefined && !isSection(section)) || (path !== "/" && path !== "/privacidad")) return null;
+  const { eventId, type, section, target, path = "/" } = value as Record<string, unknown>;
+  if (!isUuid(eventId) || !isEventType(type) || type === "visit" || type === "pageview" ||
+      (section !== undefined && !isSection(section)) || path !== "/") return null;
   if (Boolean(targets[type]) !== (target !== undefined) ||
       (target !== undefined && (typeof target !== "string" || !targets[type]?.includes(target)))) return null;
   if ((type === "section" || type === "navigation" || type === "topology") && !section) return null;
-  if (referrer !== undefined && (type !== "visit" || typeof referrer !== "string" || referrer.length > 512)) return null;
 
   return {
     eventId,
@@ -61,6 +60,6 @@ export function parseEvent(value: unknown, origin: string, referer: string | nul
     section: section ?? null,
     target: target ?? null,
     path,
-    referer: type === "visit" ? externalReferrer(referrer ?? referer, origin) : null,
+    referer: null,
   };
 }
