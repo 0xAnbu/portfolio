@@ -1,15 +1,18 @@
-import { timingSafeEqual } from "node:crypto";
+import { beginDashboardSession, dashboardEnabled, dashboardSession } from "@/lib/portfolio-dashboard-session";
+import { consumeRateLimit } from "@/lib/portfolio-telemetry-db";
 import { boundedText } from "@/lib/portfolio-telemetry-body";
 import {
   EVENT_TYPES, SECTIONS, isEventType, isSection, type EventType, type Section,
 } from "@/lib/portfolio-telemetry-events";
-import { DASHBOARD_CSRF_HEADER, DASHBOARD_HEADER, DASHBOARD_HEADERS, isUuid, SITE_ORIGIN_HEADER } from "@/lib/portfolio-telemetry-ingress.mjs";
+import { DASHBOARD_HEADERS, isUuid, requestContext, safeEqual, sameOrigin, sessionCookie } from "@/lib/portfolio-telemetry-ingress.mjs";
 import {
   DAY_MS, deleteEvents, EVENTS_PER_PAGE, getRetentionDays, readDashboard, SORTS,
   type DailyCounts, type Filters, type Removal, type StoredEvent, type VisitorRow, type VisitorSort,
 } from "@/lib/portfolio-telemetry-store";
 
 export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+export const maxDuration = 15;
 
 const eventLabels: Record<EventType, string> = {
   visit: "Visita",
@@ -222,18 +225,50 @@ function document(content: string, status = 200) {
   { status, headers: baseHeaders });
 }
 
-export function HEAD(request: Request) {
-  return new Response(null, {
-    status: process.env.PORTFOLIO_SERVER_ACTIVE === "1" && request.headers.get(DASHBOARD_HEADER) === "1" ? 200 : 404,
-    headers: baseHeaders,
-  });
+const notFound = () => new Response("No encontrado", { status: 404, headers: DASHBOARD_HEADERS });
+const privateRedirect = (cookie?: string) => {
+  const headers = new Headers({ ...DASHBOARD_HEADERS, Location: "/interactions" });
+  if (cookie) headers.set("Set-Cookie", cookie);
+  return new Response(null, { status: 303, headers });
+};
+
+function loginForm(error = false, retry?: number) {
+  const response = document(`<section><h2>Acceso de administración</h2>
+    ${error ? '<p role="alert">No se pudo iniciar sesión.</p>' : ""}
+    <form method="post" action="/interactions"><input type="hidden" name="kind" value="login">
+    <label>Clave de administración<input name="key" type="password" maxlength="512" autocomplete="current-password" required></label>
+    <button type="submit">Entrar</button></form></section>`, retry === undefined ? 401 : 429);
+  if (retry !== undefined) response.headers.set("Retry-After", String(retry));
+  return response;
 }
 
-export function GET(request: Request) {
-  const csrf = request.headers.get(DASHBOARD_CSRF_HEADER);
-  if (process.env.PORTFOLIO_SERVER_ACTIVE !== "1" || request.headers.get(DASHBOARD_HEADER) !== "1" || !csrf) {
-    return new Response("No encontrado", { status: 404, headers: DASHBOARD_HEADERS });
+function unavailable() {
+  console.error("No se pudo acceder al panel de interacciones.");
+  return document('<p role="alert">El panel no está disponible. Inténtalo más tarde.</p>', 503);
+}
+
+export async function HEAD(request: Request) {
+  const context = requestContext(request.headers);
+  if (!context?.secure || !dashboardEnabled()) return new Response(null, { status: 404, headers: baseHeaders });
+  try {
+    const session = await dashboardSession(request.headers);
+    return new Response(null, { status: session ? 200 : 401, headers: baseHeaders });
+  } catch {
+    return new Response(null, { status: 503, headers: baseHeaders });
   }
+}
+
+export async function GET(request: Request) {
+  if (!requestContext(request.headers)?.secure || !dashboardEnabled()) return notFound();
+  try {
+    const session = await dashboardSession(request.headers);
+    return session ? await renderDashboard(request, session.csrf) : loginForm();
+  } catch {
+    return unavailable();
+  }
+}
+
+async function renderDashboard(request: Request, csrf: string) {
   const now = Date.now();
   const today = Math.floor(now / DAY_MS) * DAY_MS;
   const retention = getRetentionDays();
@@ -257,9 +292,11 @@ export function GET(request: Request) {
     return document(`${filterForm(defaults)}<p class="notice" role="alert">Los filtros no son válidos. Comprueba el intervalo de fechas, el evento y la sección.</p>`, 400);
   }
   const filters: Filters = { from: start, until, type, section, visitor, sort, visitorsPage, eventsPage };
-  const data = readDashboard(filters, now);
+  const data = await readDashboard(filters, now);
   const firstDay = Math.max(start, Math.floor((now - retention * DAY_MS) / DAY_MS) * DAY_MS);
   return document(`${filterForm(filters)}
+    <form class="inline-form" action="/interactions" method="post">${csrfField(csrf)}
+      <input type="hidden" name="kind" value="logout"><button type="submit">Cerrar sesión</button></form>
     ${visitorTable(data.visitors, filters, data.hasMoreVisitors, csrf)}
     <div class="grid">
       <section><h2>Totales conservados</h2>${metrics(data.total)}<p>Retención: ${retention} días. Las IP distintas no equivalen a personas.</p></section>
@@ -279,16 +316,9 @@ export function GET(request: Request) {
 }
 
 export async function POST(request: Request) {
-  const csrf = request.headers.get(DASHBOARD_CSRF_HEADER);
-  if (process.env.PORTFOLIO_SERVER_ACTIVE !== "1" || request.headers.get(DASHBOARD_HEADER) !== "1" || !csrf) {
-    return new Response("No encontrado", { status: 404, headers: DASHBOARD_HEADERS });
-  }
-  const source = request.headers.get("origin");
-  const origin = request.headers.get(SITE_ORIGIN_HEADER);
-  const site = request.headers.get("sec-fetch-site");
-  // A no-referrer navigation can carry Origin: null; require browser same-origin metadata and a session-bound token.
-  if (!origin || site === "cross-site" || (source !== origin &&
-      !((source === null || source === "null") && site === "same-origin"))) {
+  const context = requestContext(request.headers);
+  if (!context?.secure || !dashboardEnabled()) return notFound();
+  if (!sameOrigin(request.headers, context.origin, true)) {
     return document("<p>Origen no permitido.</p>", 403);
   }
   if (!/^application\/x-www-form-urlencoded\s*(?:;|$)/i.test(request.headers.get("content-type") ?? "")) {
@@ -297,10 +327,35 @@ export async function POST(request: Request) {
   const body = await boundedText(request, 8_192);
   if ("status" in body) return document("<p>Solicitud no válida.</p>", body.status);
   const form = new URLSearchParams(body.text);
-  const proof = form.get("csrf");
-  if (!proof || !/^[0-9a-f]{64}$/.test(proof) || !timingSafeEqual(Buffer.from(proof), Buffer.from(csrf))) {
-    return document("<p>Solicitud no autorizada.</p>", 403);
+  try {
+    if (form.get("kind") === "login") {
+      const retry = await consumeRateLimit("dashboard-login", context.ip, 8, 120, 5 * 60_000);
+      if (retry !== undefined) return loginForm(true, retry);
+      const token = await beginDashboardSession(form.get("key") ?? "");
+      if (!token) return loginForm(true);
+      // Reauthentication replaces any existing session for this browser.
+      const previous = await dashboardSession(request.headers);
+      if (previous) await previous.revoke();
+      return privateRedirect(sessionCookie(token));
+    }
+
+    const session = await dashboardSession(request.headers);
+    if (!session) return notFound();
+    const proof = form.get("csrf");
+    if (!proof || !/^[0-9a-f]{64}$/.test(proof) || !safeEqual(proof, session.csrf)) {
+      return document("<p>Solicitud no autorizada.</p>", 403);
+    }
+    if (form.get("kind") === "logout") {
+      await session.revoke();
+      return privateRedirect(sessionCookie(""));
+    }
+    return await removeInteractions(form, session.csrf);
+  } catch {
+    return unavailable();
   }
+}
+
+async function removeInteractions(form: URLSearchParams, csrf: string) {
   const kind = form.get("kind"), uuid = form.get("visitor");
   const refs = [...new Set(form.getAll("ref"))];
   let removal: Removal;
@@ -319,8 +374,8 @@ export async function POST(request: Request) {
     return document('<p role="alert">No hay una selección válida para borrar.</p><a href="/interactions">Volver</a>', 400);
   }
   if (form.get("confirm") === "yes") {
-    deleteEvents(removal);
-    return new Response(null, { status: 303, headers: { ...DASHBOARD_HEADERS, Location: "/interactions" } });
+    await deleteEvents(removal);
+    return privateRedirect();
   }
   return document(`<section><h2>Confirmar eliminación</h2><p>Se eliminarán ${html(description)}. Esta acción no se puede deshacer desde el panel.</p>
     <form method="post" action="/interactions">${csrfField(csrf)}<input type="hidden" name="confirm" value="yes"><input type="hidden" name="kind" value="${kind}">

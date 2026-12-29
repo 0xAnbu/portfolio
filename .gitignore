@@ -1,6 +1,7 @@
 /node_modules/
 /.next/
 /.cache/
+/.vercel/
 /coverage/
 *.tsbuildinfo
 next-env.d.ts
@@ -11,5 +12,11 @@ next-env.d.ts
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
+*.dump
 npm-debug.log*
 .DS_Store
+.vercel
+.env*

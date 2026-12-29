@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -9,6 +9,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
+import pg from "pg";
+import { testDatabaseUrl } from "./test-database.mjs";
 
 const dir = fileURLToPath(new URL("../", import.meta.url));
 const probe = createServer().listen(0, "127.0.0.1");
@@ -20,23 +22,28 @@ await probeClosed;
 
 const temporary = await mkdtemp(join(tmpdir(), "portfolio-interactions-"));
 const dbPath = join(temporary, "interactions.sqlite");
+const databaseUrl = testDatabaseUrl();
+const postgres = new pg.Pool({ connectionString: databaseUrl, allowExitOnIdle: true });
 const origin = `http://127.0.0.1:${port}`;
 const alternateHost = "portfolio.example.test";
 const alternateOrigin = `https://${alternateHost}`;
 const proxyHeaders = { Host: alternateHost, "X-Forwarded-Proto": "https" };
 const key = randomBytes(32).toString("hex");
+const dev = process.argv.includes("--dev");
 let child;
 let logs = "";
 let browserOrigin = origin;
 let admin = "", csrf = "";
 const agent = "Portfolio QA <b>HTML</b>";
 
-async function start(proxyIp = "") {
+async function start(proxyIp = "", url = databaseUrl) {
   browserOrigin = proxyIp ? `https://127.0.0.1:${port}` : origin;
-  child = spawn(process.execPath, ["server.mjs"], {
+  const args = dev ? ["--env-file-if-exists=.env.local", "server.mjs", "--dev"] : ["server.mjs"];
+  child = spawn(process.execPath, args, {
     cwd: dir,
-    env: { ...process.env, NODE_ENV: "production", NEXT_TELEMETRY_DISABLED: "1", PORT: String(port), PORTFOLIO_HOST: "127.0.0.1",
-      PORTFOLIO_ORIGIN: origin, TRUSTED_PROXY_IP: proxyIp, INTERACTIONS_DB_PATH: dbPath,
+    env: { ...process.env, VERCEL: "", NODE_ENV: dev ? "development" : "production", NEXT_TELEMETRY_DISABLED: "1",
+      PORT: String(port), PORTFOLIO_HOST: "127.0.0.1", PORTFOLIO_ORIGIN: origin,
+      TRUSTED_PROXY_IP: proxyIp, INTERACTIONS_DATABASE_URL: url,
       INTERACTIONS_RETENTION_DAYS: "30", INTERACTIONS_DASHBOARD_KEY: key },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -129,7 +136,7 @@ function visitorCookie(response, secure = true) {
 }
 
 async function login() {
-  const reply = await request(`/interactions?q=${key}`);
+  const reply = await authenticate(key);
   assertPrivate(reply, 303);
   assert.equal(reply.headers.get("location"), "/interactions");
   const cookie = reply.headers.get("set-cookie");
@@ -141,6 +148,13 @@ async function login() {
   return page;
 }
 
+
+function authenticate(proof, headers = {}) {
+  return request("/interactions", {
+    method: "POST", headers: { Origin: browserOrigin, ...headers },
+    body: new URLSearchParams({ kind: "login", key: proof }),
+  });
+}
 async function panel(path = "") {
   const response = await request(`/interactions${path}`, { headers: { Cookie: admin } });
   assertPrivate(response, 200);
@@ -180,9 +194,19 @@ try {
     seed.run("192.0.2.2", Date.now(), "Legacy visible");
     seed.run("192.0.2.1", Date.now() - 31 * 86_400_000, "Legacy expirado");
   });
+  const migrate = (script, args = []) => execFileSync(process.execPath, [`scripts/${script}`, ...args], {
+    cwd: dir, env: { ...process.env, INTERACTIONS_DATABASE_URL: databaseUrl }, encoding: "utf8",
+  });
+  assert.match(migrate("migrate.mjs"), /Migraciones aplicadas: \d+/);
+  assert.match(migrate("migrate-sqlite.mjs", [dbPath]), /2 interacciones y 0 recibos/);
+  assert.match(migrate("migrate-sqlite.mjs", [dbPath]), /no se modificaron datos/);
   await start();
-  assertPrivate(await request("/interactions", { headers: { "X-Portfolio-Dashboard": "1" } }), 404);
-  assertPrivate(await request("/interactions?q=invalid"), 404);
+  const unauthenticated = await request("/interactions", { headers: { "X-Portfolio-Dashboard": "1" } });
+  assertPrivate(unauthenticated, 401);
+  assert.doesNotMatch(await unauthenticated.text(), /Legacy visible|Histórico de eventos/);
+  assertPrivate(await request("/interactions?q=invalid"), 401);
+  assertPrivate(await request("/interactions", { method: "HEAD" }), 401);
+  assertPrivate(await authenticate("invalid", { Origin: "https://example.net" }), 403);
   assertPrivate(await request("/interactions/no-existe"), 404);
   assert.equal((await request("/api/interactions")).status, 405);
   const theme = { type: "theme", target: "oscuro" };
@@ -192,51 +216,63 @@ try {
     headers: { "X-Portfolio-Site-Origin": alternateOrigin },
   })).status, 403);
   assert.equal((await capture({ type: "project", target: "no-autorizado" })).status, 400);
-  assert.equal((await pageLoad({ headers: { "Sec-GPC": "1" } })).headers.get("set-cookie"), null);
+  const home = await pageLoad({ headers: { Referer: "https://example.org/a?omit=1" } });
+  assert.equal(home.headers.get("set-cookie"), null);
+  assert.match(home.html, /Javier Palacios/);
+  assert.equal((await postgres.query("SELECT count(*)::int AS n FROM interactions WHERE visitor_uuid IS NOT NULL")).rows[0].n, 0,
+    "Servir HTML no debe registrar visitas");
   assert.equal((await pageLoad({ headers: { "Sec-Purpose": "prefetch" } })).headers.get("set-cookie"), null);
-  assert.equal((await capture(theme)).headers.get("set-cookie"), null);
-  const a = visitorCookie(await pageLoad({ headers: { Referer: "https://example.org/a?omit=1" } }));
-  const b = visitorCookie(await pageLoad());
+  const visit = { type: "visit", eventId: randomUUID(), referer: "https://example.org/a?omit=1" };
+  const first = await capture(visit);
+  assert.equal(first.status, 204);
+  const a = visitorCookie(first);
+  assert.equal(visitorCookie(await capture(visit)), a, "El reintento sin cookie recupera el mismo visitante");
+  const b = visitorCookie(await capture({ type: "visit" }));
   assert.notEqual(a, b);
-  assert.equal((await pageLoad({ cookie: a })).headers.get("set-cookie"), null);
+  assert.equal((await capture({ type: "visit" }, { cookie: b })).headers.get("set-cookie"), null);
   const drag = { type: "topology", section: "habilidades", target: "arrastre", eventId: randomUUID() };
   const project = { type: "project", section: "proyectos", target: "ai-gate", eventId: randomUUID() };
   const section1 = { type: "section", section: "proyectos", eventId: randomUUID() };
   const section2 = { ...section1, eventId: randomUUID() };
   const concurrent = await Promise.all([drag, drag, project, section1, drag, section2, {type:"theme",target:"oscuro"}].map(event => capture(event, { cookie:a })));
   assert(concurrent.every(response => response.status === 204));
-  assert.equal((await capture({ ...drag, eventId: randomUUID() }, { cookie: a, headers: { DNT: "1" } })).status, 204);
-  inspect(db => {
-    assert.equal(db.prepare("PRAGMA user_version").get().user_version, 2);
-    assert.equal(db.prepare("PRAGMA journal_mode").get().journal_mode, "wal");
-    const rows = db.prepare("SELECT ip, type, path, referer, visitor_uuid FROM interactions ORDER BY id").all();
-    assert.equal(rows.length, 9);
-    assert.equal(rows[0].visitor_uuid, null);
-    assert(rows.slice(1).every(row => row.ip === "127.0.0.1"));
-    assert.equal(rows[1].path, "/");
-    assert.equal(rows[1].referer, "https://example.org");
-    assert.equal(rows.filter(row => row.type === "topology").length, 1);
-    db.prepare("UPDATE interactions SET occurred_at = occurred_at - 1860000 WHERE visitor_uuid = ?").run(uuid(a));
-  });
+  const { rows } = await postgres.query("SELECT ip, type, path, referer, visitor_uuid FROM interactions ORDER BY id");
+  assert.equal(rows.length, 9);
+  assert.equal(rows[0].visitor_uuid, null);
+  assert(rows.slice(1).every(row => row.ip === "127.0.0.1"));
+  assert.equal(rows[1].path, "/");
+  assert.equal(rows[1].referer, "https://example.org");
+  assert.equal(rows.filter(row => row.type === "topology").length, 1);
+  assert.equal(rows.filter(row => row.type === "pageview").length, 1);
+  await postgres.query("UPDATE interactions SET occurred_at = occurred_at - 1860000 WHERE visitor_uuid = $1", [uuid(a)]);
 
   await stop();
   logs = "";
   await start("127.0.0.1");
   // The trusted TLS proxy preserves Host when a different public name is used.
-  const alternateVisitor = visitorCookie(await pageLoad({ headers: proxyHeaders }));
+  const alternateVisitor = visitorCookie(await capture({ type: "visit" }, { source: alternateOrigin, headers: proxyHeaders }));
   assert.equal((await capture(theme, { source: origin, headers: proxyHeaders })).status, 403);
   const insecure = { Host: alternateHost, "X-Forwarded-Proto": "http" };
-  const httpVisitor = visitorCookie(await pageLoad({ headers: insecure }), false);
+  const browserHeaders = { ...insecure, "Sec-GPC": "1", DNT: "1" };
+  const blockedVisit = await capture({ type: "visit" }, { source: `http://${alternateHost}`, headers: browserHeaders });
+  assert.equal(blockedVisit.status, 204);
+  assert.equal(blockedVisit.headers.get("set-cookie"), null);
+  const httpVisitor = visitorCookie(await capture({ type: "visit" }, { source: `http://${alternateHost}`, headers: insecure }), false);
+  const hostAction = { type: "theme", target: "claro", eventId: randomUUID() };
+  assert.equal((await capture(hostAction, {
+    cookie: httpVisitor, source: `http://${alternateHost}`, headers: insecure,
+  })).status, 204);
   const isolated = { type: "theme", target: "oscuro", eventId: randomUUID() };
-  assert.equal((await capture(isolated, { cookie: httpVisitor, source: alternateOrigin, headers: proxyHeaders })).status, 204);
-  const insecureLogin = await request(`/interactions?q=${key}`, { headers: insecure });
+  const isolation = await capture(isolated, { cookie: httpVisitor, source: alternateOrigin, headers: proxyHeaders });
+  const isolatedVisitor = visitorCookie(isolation);
+  assert.notEqual(uuid(isolatedVisitor), uuid(httpVisitor), "HTTPS no debe aceptar la cookie de visitante HTTP");
+  const insecureLogin = await authenticate(key, { ...insecure, Origin: `http://${alternateHost}` });
   assertPrivate(insecureLogin, 404);
   assert.equal(insecureLogin.headers.get("set-cookie"), null);
-  const home = await pageLoad({ cookie: httpVisitor, headers: insecure });
-  assert.match(home.html, /data-analytics="on"/);
-  assert.equal(home.headers.get("set-cookie"), null);
-  assertPrivate(await request("/interactions", { headers: proxyHeaders }), 404);
-  const remoteLogin = await request(`/interactions?q=${key}`, { headers: proxyHeaders });
+  const insecureHome = await pageLoad({ cookie: httpVisitor, headers: insecure });
+  assert.equal(insecureHome.headers.get("set-cookie"), null);
+  assertPrivate(await request("/interactions", { headers: proxyHeaders }), 401);
+  const remoteLogin = await authenticate(key, { ...proxyHeaders, Origin: "null", "Sec-Fetch-Site": "same-origin" });
   assertPrivate(remoteLogin, 303);
   const remoteCookie = remoteLogin.headers.get("set-cookie").split(";", 1)[0];
   const remotePanel = await request("/interactions", { headers: { ...proxyHeaders, Cookie: remoteCookie } });
@@ -244,7 +280,8 @@ try {
   const remoteHtml = await remotePanel.text();
   assert(visitorRow(remoteHtml, uuid(alternateVisitor)), "La visita HTTPS no apareció en el panel");
   assert(visitorRow(remoteHtml, uuid(httpVisitor)), "La visita HTTP no apareció en el panel");
-  assert(!remoteHtml.includes(isolated.eventId), "HTTPS no debe aceptar el UUID enviado en la cookie HTTP");
+  assert(remoteHtml.includes(hostAction.eventId), "La interacción desde el host no apareció en el panel");
+  assert.match(visitorRow(remoteHtml, uuid(isolatedVisitor)), /<td>1<[/]td><td>1<[/]td>/);
   const remoteCsrf = remoteHtml.match(/name="csrf" value="([a-f0-9]{64})"/)[1];
   for (const [source, status] of [[origin, 403], [alternateOrigin, 200]]) {
     const review = await request("/interactions", { method: "POST",
@@ -253,7 +290,7 @@ try {
     });
     assertPrivate(review, status);
   }
-  await pageLoad({ cookie: a, ip: "203.0.113.8" });
+  await capture({ type: "visit" }, { cookie: a, ip: "203.0.113.8" });
   let html = await login();
   assert(html.indexOf("Resumen por visitante") < html.indexOf("Histórico de eventos"));
   const row = visitorRow(html, uuid(a));
@@ -274,10 +311,9 @@ try {
   assertPrivate(badToken, 403);
   assert.equal((await capture({type:"project",section:"proyectos",target:"inspector-g"}, {cookie:`${a}; ${admin}`})).status, 204);
   assert.doesNotMatch(await panel(), /inspector-g/);
-  assert.equal((await pageLoad({ cookie: admin })).headers.get("set-cookie"), null);
-  const c = visitorCookie(await pageLoad());
+  assert.equal((await capture({ type: "visit" }, { cookie: admin })).headers.get("set-cookie"), null);
+  const c = visitorCookie(await capture({ type: "visit" }));
   assert.notEqual(c, b);
-  assert.equal((await capture({type:"topology",section:"inicio",target:"mapa"}, {cookie:c,headers:{"Sec-GPC":"1"}})).status, 204);
   assert.match(visitorRow(await panel(), uuid(c)), /<td>1<[/]td><td>0<[/]td><td>0<[/]td>/);
 
   const single = [["kind","events"],["ref",drag.eventId]];
@@ -291,22 +327,46 @@ try {
   assert.match(visitorRow(html, uuid(a)), /Proyectos<[/]dt><dd>0/);
   await remove("visitor", [["visitor",uuid(a)]]);
   assert.equal(visitorRow(await panel(),uuid(a)), undefined);
-  await pageLoad({ cookie: a });
+  await capture({ type: "visit" }, { cookie: a });
   assert.match(visitorRow(await panel(),uuid(a)), /<td>1<[/]td><td>0<[/]td><td>0<[/]td>/);
   await remove("identified");
   html = await panel();
   assert.doesNotMatch(html, /data-visitor=/);
+  const logout = await adminPost([["kind", "logout"]]);
+  assertPrivate(logout, 303);
+  assert.match(logout.headers.get("set-cookie"), /Max-Age=0/);
+  assertPrivate(await request("/interactions", { headers: { Cookie: admin } }), 401);
+  await login();
   assert.match(html, /Legacy visible/);
   await remove("all");
   await stop();
   logs = "";
   await start();
-  html = await login();
+  // La sesión y el borrado se observan después de reiniciar el proceso.
+  html = await panel();
   assert.doesNotMatch(html, /data-visitor=|Legacy visible|ai-gate/);
-  for (let attempt = 0; attempt < 8; attempt++) assertPrivate(await request("/interactions?q=invalid"), 404);
-  assertPrivate(await request(`/interactions?q=${key}`), 404);
-  console.log("Interacciones: primera carga HTTP/HTTPS, sesión, CSRF, UUID, IP, concurrencia, migración, filtros, borrado y reinicio verificados.");
+  await postgres.query("UPDATE interaction_sessions SET expires_at = now() - INTERVAL '1 second'");
+  assertPrivate(await request("/interactions", { headers: { Cookie: admin } }), 401);
+  // El límite de autenticación no se reinicia al arrancar otra instancia.
+  let limited;
+  for (let attempt = 0; attempt < 9; attempt++) {
+    limited = await authenticate("invalid");
+    if (limited.status === 429) break;
+    assertPrivate(limited, 401);
+  }
+  assertPrivate(limited, 429);
+  await stop();
+  logs = "";
+  await start();
+  assertPrivate(await authenticate(key), 429);
+  await stop();
+  logs = "";
+  await start("", "postgresql://127.0.0.1:1/portfolio_test_unavailable");
+  assert.match((await pageLoad()).html, /Javier Palacios/);
+  assert.equal((await capture({ type: "visit" })).status, 503);
+  console.log(`Interacciones (${dev ? "dev" : "producción"}): HTML sin escritura, HTTP/HTTPS, sesión revocable, CSRF, privacidad, UUID, rate limit, concurrencia, migración, filtros, borrado y reinicio verificados.`);
 } finally {
   await stop();
+  await postgres.end();
   await rm(temporary, { recursive: true, force: true });
 }

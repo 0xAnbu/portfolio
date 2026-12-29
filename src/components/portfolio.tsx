@@ -6,7 +6,7 @@ import { useTheme } from "next-themes";
 import { useEffect, useState, type ReactNode } from "react";
 import { bugBounty, credentials, education, jobs, profile, projects, sections, skills, type Section } from "@/data/portfolio";
 import PortfolioContact from "./portfolio-contact";
-import { record } from "./portfolio-events";
+import { record, scheduleVisit } from "./portfolio-events";
 import Topology from "./topology";
 
 function SectionHeading({ title, caption }: { title: string; caption: string }) {
@@ -136,6 +136,7 @@ function useActiveSection() {
 }
 
 export default function Portfolio({ contactEnabled }: { contactEnabled: boolean }) {
+  useEffect(scheduleVisit, []);
   const active = useActiveSection();
   const { resolvedTheme, setTheme } = useTheme();
   return <>

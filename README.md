@@ -12,171 +12,85 @@ test -e .env.local || install -m 600 .env.example .env.local
 npm run dev
 ```
 
-Abrir `http://localhost:3000`. Las variables de `.env.local` no se versionan. El contacto directo por LinkedIn y GitHub está disponible sin credenciales; para habilitar el formulario se requieren `RESEND_API_KEY`, `CONTACT_FROM` (remitente de un dominio verificado en Resend) y `CONTACT_TO` (buzón receptor). El navegador no recibe estos valores. El servidor remite el mensaje en texto plano mediante Resend.
-
-## Probar la versión de producción en local
-
-Con el código de este portfolio ya descargado y **Node.js 24 o superior**, ejecuta:
+Abrir `http://localhost:3000`. La portada, el teclado y los enlaces funcionan sin configurar un backend. Para probar telemetría y administración, configura un PostgreSQL de desarrollo y una clave privada en `.env.local`:
 
 ```sh
-cd "$HOME/Development/Portfolio/3d-portfolio"
-npm ci
-npm run build
-
-install -d -m 700 "$HOME/.local/share/portfolio-preview"
-PORT=3000 \
-PORTFOLIO_HOST=127.0.0.1 \
-PORTFOLIO_ORIGIN=http://localhost:3000 \
-INTERACTIONS_DB_PATH="$HOME/.local/share/portfolio-preview/interactions.sqlite" \
-npm start
+node --env-file=.env.local scripts/migrate.mjs
+npm run dev
 ```
 
-Deja esa terminal abierta y abre **[http://localhost:3000](http://localhost:3000)** en el navegador (en Linux, también puedes ejecutar `xdg-open http://localhost:3000` desde otra terminal). No hace falta copiar `.env.example` ni configurar Resend para ver el sitio. Si ya hay un servidor de desarrollo abierto en este directorio, deténlo antes de compilar. Para usar otro puerto, cambia también `PORTFOLIO_ORIGIN` y la URL del navegador.
+Para validar la compilación local con esa misma configuración, detén `dev`, ejecuta `npm run build` y arranca `node --env-file=.env.local server.mjs`. Exporta antes las variables de Resend, si lo quieres habilitado **en ese build**. `npm start` también arranca el servidor local con las variables ya exportadas. El servidor local conserva la opción de un proxy HTTPS de confianza y el acceso al portfolio desde LAN; no se ejecuta en Vercel. El panel requiere HTTPS o loopback local.
 
-La vista previa utiliza una base distinta de la predeterminada de desarrollo. El panel `/interactions` permanece cerrado si no proporcionas `INTERACTIONS_DASHBOARD_KEY` al arrancar.
+## Arquitectura y despliegue en Vercel
 
-## Publicar el portfolio con telemetría
+- `src/app/page.tsx`, `src/components/` y `public/`: portada prerenderizada por Next.js, navegación, teclado WebGL (Three.js, Chibi y GSAP), recursos y fallback. Los chunks con hash usan la caché inmutable de Next/Vercel. La portada no hace SSR ni consulta al servidor. Las capturas WebP se sirven directamente, sin la función de optimización de imágenes.
+- `src/app/api/interactions/`, `src/app/api/send/` y `src/app/interactions/`: funciones Node.js en `fra1` para telemetría, contacto por Resend y panel. `src/lib/` contiene validación, sesiones, límites distribuidos y consultas PostgreSQL. No hay servidor Node permanente ni middleware global en Vercel.
+- `migrations/`: esquema versionado. Los datos se guardan en PostgreSQL, no en los despliegues. El panel y los endpoints devuelven `Cache-Control: no-store`; el panel no se indexa.
 
-[GitHub Pages](https://docs.github.com/en/pages/getting-started-with-github-pages/what-is-github-pages) solo sirve archivos estáticos. No ejecuta el servidor de Next.js, SQLite, `/interactions` ni el formulario. Puedes guardar el código en [GitHub](https://github.com/0xAnbu/portfolio) y servir la aplicación completa desde una VM con Node.js y un dominio HTTPS. No publiques `.next`, bases SQLite, `.env.local` ni la clave del panel en Pages.
+### Entornos y secretos
 
-### Servidor público: Node.js y Caddy
+| Variable | Uso |
+|---|---|
+| `INTERACTIONS_DATABASE_URL` | PostgreSQL, solo servidor. En Neon, URL TLS preferiblemente pooled para el runtime. |
+| `INTERACTIONS_DASHBOARD_KEY` | Clave de administración aleatoria de 32–512 caracteres; solo servidor. Generar con un gestor de secretos o `openssl rand -hex 32` y guardar sin compartir. |
+| `INTERACTIONS_RETENTION_DAYS` | 30 por defecto; rango 1–365. |
+| `RESEND_API_KEY`, `CONTACT_FROM`, `CONTACT_TO` | Opcionales. Si están las tres en build y runtime, se habilita el formulario. `CONTACT_FROM` exige un dominio verificado en Resend. Con o sin formulario se conservan los enlaces directos. |
+| `PORTFOLIO_ORIGIN` | Opcional: restringe el formulario a un origen canónico, sin ruta ni barra final. |
+| `PORT`, `PORTFOLIO_HOST`, `TRUSTED_PROXY_IP` | Solo servidor local. Si activas un proxy, debe conservar `Host` y sobrescribir `X-Real-IP` y `X-Forwarded-Proto`. |
 
-En un servidor Linux con systemd, Node.js 24+ y npm instalados para todo el sistema, Caddy, Git y OpenSSL:
+Usa bases/ramas y credenciales distintas en Development, Preview y Production; no clones filas de producción para QA. Guarda las claves en Vercel Environment Variables por entorno, como sensibles y sin prefijo público. Para ejecutar una migración proporciona la URL mediante variables de proceso o un archivo privado fuera del repo; no la escribas en la línea de comandos. No uses `.env.local` para guardar credenciales de producción.
 
-1. Sube tus commits con `git push origin main`. Haz que un dominio como `portfolio.example.com` apunte a la IP pública de la VM (registro DNS `A`, y `AAAA` solo si hay IPv6 operativo). Permite tráfico entrante a `80/tcp` y `443/tcp`. No expongas `3000/tcp`.
-2. Clona y compila con un usuario de servicio no privilegiado:
+### Primera publicación y actualizaciones
 
-   ```sh
-   sudo useradd --system --create-home --shell /usr/sbin/nologin portfolio
-   sudo install -d -o portfolio -g portfolio -m 0755 /opt/portfolio
-   sudo install -d -o portfolio -g portfolio -m 0700 /var/lib/portfolio
-   sudo -u portfolio -H git clone https://github.com/0xAnbu/portfolio.git /opt/portfolio
-   cd /opt/portfolio
-   sudo -u portfolio -H npm ci
-   sudo -u portfolio -H npm run build
-   ```
+1. Identifica el proyecto correcto con `vercel project ls` y `vercel project inspect`, y vincula con `vercel link --yes --scope <equipo> --project <proyecto>`. El preset en `vercel.json` es Next.js con `npm ci`; no hace falta conectar Git ni cambiar DNS.
+2. Conecta PostgreSQL en `fra1` o en la región más próxima disponible. En Marketplace, comprueba los planes con `vercel integration add neon --help`; `free_v3` es el plan gratuito mostrado por la CLI. Acepta las condiciones solo con autorización del titular. Conecta la base de producción solo a Production y usa una rama vacía o una base aislada para Preview, con sus propias credenciales.
+3. En cada destino, ejecuta `node scripts/migrate.mjs` con `INTERACTIONS_DATABASE_URL` del entorno correspondiente. La CLI verifica las versiones y los checksums. No ejecuta DDL durante una petición.
+4. Ejecuta las pruebas locales. Para inspeccionar qué se sirve estáticamente, usa `vercel pull --yes --environment=preview` y `vercel build`: el prerender de `/` debe incluir `index.prerender-fallback.html` con `expiration: false` en `.vercel/output/functions/`, sin rewrite global a una función. Usa Preview protegido para comprobar telemetría, panel y WebGL con datos de prueba. En un proyecto nuevo no presupongas que el primer despliegue no va a asignar un dominio. `vercel deploy --prod --skip-domain` omite los alias personalizados, pero la URL generada de producción puede apuntar al nuevo despliegue; confirma la protección antes de usarlo. Haz el build remoto si necesitas que el formulario se habilite con las variables sensibles de ese entorno.
+5. Comprueba el despliegue, las migraciones, el aislamiento de entornos y la protección de `/interactions` antes de `vercel promote <url-o-id>`. Si ya había producción, guarda el ID anterior. Para revertir el alias usa `vercel rollback <id-anterior>`, siempre que ese despliegue sea compatible con el esquema actual. Revertir el código no revierte ni borra las interacciones.
 
-   Si el repositorio es privado, configura una clave de despliegue de solo lectura para el usuario `portfolio` y usa `git@github.com:0xAnbu/portfolio.git`. Mantén `/var/lib/portfolio` en un volumen local persistente compatible con WAL; no lo reemplaces al actualizar el código.
-3. Crea `/etc/portfolio.env` con permisos `0600` y edítalo con `sudoedit /etc/portfolio.env`:
+No habilites servicios de pago automáticamente. Consulta [Vercel Hobby](https://vercel.com/docs/plans/hobby) y [Neon Free](https://neon.com/pricing) antes de aprovisionar: el uso gratuito tiene límites de cómputo, transferencia y almacenamiento. El backend o PostgreSQL pueden arrancar en frío; la portada CDN no los necesita. No hay tráfico artificial para mantenerlos activos.
 
-   ```sh
-   sudo test -e /etc/portfolio.env || sudo install -m 0600 /dev/null /etc/portfolio.env
-   sudoedit /etc/portfolio.env
-   ```
+### Importar histórico SQLite
 
-   ```dotenv
-   PORT=3000
-   PORTFOLIO_HOST=127.0.0.1
-   PORTFOLIO_ORIGIN=https://portfolio.example.com
-   TRUSTED_PROXY_IP=127.0.0.1
-   INTERACTIONS_DB_PATH=/var/lib/portfolio/interactions.sqlite
-   INTERACTIONS_RETENTION_DAYS=30
-   ```
+Conserva una copia SQLite consistente (`.backup` o la API backup de SQLite), con permisos `0600`, fuera del repositorio. No copies únicamente el archivo principal si se usa WAL. Importa cada origen por separado: no mezcles histórico de pruebas con producción. Aplica primero el esquema y, **antes de recibir eventos en el destino**, ejecuta:
 
-   Sustituye el dominio. Genera una clave con `openssl rand -hex 32`, guárdala en tu gestor de secretos y añádela al archivo como `INTERACTIONS_DASHBOARD_KEY`. Sin clave, `/interactions` no abre. `PORTFOLIO_ORIGIN` es el origen permitido para el formulario de contacto; no limita los hosts HTTPS desde los que funciona Interactions.
-4. Crea `/etc/systemd/system/portfolio.service`:
-
-   ```ini
-   [Unit]
-   Description=Portfolio
-   After=network.target
-
-   [Service]
-   User=portfolio
-   WorkingDirectory=/opt/portfolio
-   Environment=NODE_ENV=production
-   EnvironmentFile=/etc/portfolio.env
-   ExecStart=npm start
-   Restart=on-failure
-
-   [Install]
-   WantedBy=multi-user.target
-   ```
-
-5. Añade al `Caddyfile` este sitio (sustituye el dominio):
-
-   ```caddyfile
-   portfolio.example.com {
-     reverse_proxy 127.0.0.1:3000 {
-       header_up X-Real-IP {remote_host}
-       header_up X-Forwarded-Proto {http.request.scheme}
-     }
-   }
-   ```
-
-   Caddy conserva `Host` y gestiona el certificado público. No copies esta configuración detrás de un CDN sin adaptar la cadena de confianza: `{remote_host}` sería el nodo del CDN. Deja los logs de acceso desactivados para `/interactions` también en CDN y proxies: la primera URL lleva `?q=…`, aunque se limpia de inmediato.
-6. Arranca y comprueba desde otra red:
-
-   ```sh
-   sudo systemctl daemon-reload
-   sudo systemctl enable --now portfolio
-   sudo caddy validate --config /etc/caddy/Caddyfile
-   sudo systemctl reload caddy
-   curl -I https://portfolio.example.com/
-   curl -I https://portfolio.example.com/interactions  # 404 sin sesión
-   ```
-
-   Usa `npm start`, no `next start`, y mantén una única instancia de Node. En tu navegador administrativo abre `https://portfolio.example.com/interactions?q=<clave>` directamente, sin compartir el enlace. La sesión dura 30 minutos y se invalida al reiniciar el proceso. Para probar el registro, abre la portada desde otro perfil de navegador. El perfil con sesión de administrador no cuenta.
-
-### Acceso desde otra IP o dominio
-
-No hay lista de IP de administradores. Puedes entrar desde cualquier red donde alcance el servidor, con HTTPS y la clave. Para usar otro nombre o IP en la URL del panel, ese nombre o IP debe estar servido por el proxy con un certificado válido. Las sesiones son propias de cada host y los eventos van a la misma base del servidor.
-
-En LAN, la telemetría funciona desde `http://192.168.x.x:3000`. Las cookies de visitante de HTTP y HTTPS son distintas. El panel sigue reservado a HTTPS o `http://localhost:3000` desde el propio servidor. Para abrirlo desde otra IP de la LAN, usa el dominio público por HTTPS o configura el proxy para `https://<IP-LAN>` con `tls internal` y confía en la CA de Caddy en cada dispositivo. No envíes la clave por HTTP desde otro dispositivo.
-
-### Si quieres una entrada en GitHub Pages
-
-Después de publicar la app en su dominio HTTPS, añade un `docs/index.html` con un enlace a ese dominio. Sube el archivo y activa **Settings → Pages → Deploy from a branch → `main` → `/docs` → Save**. `https://0xanbu.github.io/portfolio/` será una portada con enlace; la aplicación y sus datos seguirán en el servidor Node.
-
-Una carga de la portada se registra tanto en desarrollo como en producción. La cookie propia contiene un UUID aleatorio y caduca a los 90 días. El UUID identifica un perfil de navegador, no una IP ni una persona. Una visita empieza con la primera carga o tras 30 minutos de inactividad. Cargas de página y consultas de sección no cuentan como acciones deliberadas. En el mapa se registran la selección de una tecla, el restablecimiento y cada arrastre completado una sola vez. No se registran `hover`, movimientos del cursor, contenido de formularios ni consultas del referente.
-
-El resumen se consulta sobre el histórico conservado: no hay contadores duplicados. Los filtros seleccionan perfiles con eventos que coinciden; sus cifras cuentan todo lo conservado. El panel permite revisar y confirmar el borrado de eventos, visitantes, todos los perfiles identificados o el histórico completo. Las referencias aleatorias de reintento no identifican a visitantes y se purgan al cumplir 24 horas; evitan volver a insertar eventos recientemente eliminados al recibir un reintento.
-
-## Migración SQLite y reversión
-
-Antes de actualizar un despliegue existente, detén el proceso y guarda una copia consistente de la base con `.backup` de SQLite o con la API de backup de SQLite, en un archivo protegido fuera del repositorio. La migración de v1 a v2 es transaccional: conserva las filas previas y no les inventa un UUID. Los eventos antiguos permanecen como histórico sin atribución. No copies únicamente el archivo principal mientras el WAL esté activo.
-
-Para volver a v1, detén el servidor y trabaja sobre una **copia** de la base actual. Comprueba `PRAGMA user_version` (debe ser `2`) y ejecuta:
-
-```sql
-BEGIN IMMEDIATE;
-UPDATE interactions SET type = 'visit' WHERE type = 'pageview';
-DROP INDEX interactions_visitor_time;
-DROP INDEX interactions_event_ref;
-ALTER TABLE interactions DROP COLUMN visitor_uuid;
-ALTER TABLE interactions DROP COLUMN event_ref;
-DROP TABLE interaction_receipts;
-PRAGMA user_version = 1;
-COMMIT;
-PRAGMA integrity_check;
+```sh
+node scripts/migrate-sqlite.mjs /ruta/absoluta/interactions.sqlite
 ```
 
-La reversión conserva las filas, pero descarta la atribución por UUID y recupera la semántica v1 de contar cada carga como visita. Conserva el archivo v2 y usa la copia comprobada en `INTERACTIONS_DB_PATH` al arrancar la versión anterior. Los backups tienen su propia caducidad: un borrado en el panel no borra copias ya tomadas.
+El importador acepta v1 y v2, verifica integridad, compara los campos de los eventos y los recibos y revierte ante discrepancias. Los registros antiguos sin atribución siguen sin UUID. El mismo snapshot no se importa dos veces ni restaura filas borradas; el comando rechaza mezclar copias diferentes en un mismo destino. No borres originales después de migrar.
 
-La implementación no certifica cumplimiento del RGPD. Antes de publicar, el responsable debe revisar la base jurídica, la información al visitante, la conservación real (incluidos backups), los encargados de tratamiento y el canal de derechos.
+### Telemetría y panel
+
+La visita se programa después de hidratar y pintar la portada. Las acciones se envían en segundo plano desde una cola en memoria de 16 eventos; cada evento caduca a los 30 segundos, tiene hasta tres intentos y conserva su identificador al reintentarse. Se respeta `Retry-After`, DNT y GPC. Al cerrar la página solo se intenta una entrega en curso con `keepalive`; nunca se garantiza la entrega.
+
+La cookie propia de visitante contiene un UUID y caduca a los 90 días. Una visita empieza con la primera carga o tras 30 minutos de inactividad. Cargas de página y consultas de sección no cuentan como acciones deliberadas. En el mapa se registran la selección de una tecla, el restablecimiento y cada arrastre completado una sola vez. No se registran `hover`, movimientos del cursor, contenido de formularios ni rutas o consultas del referente.
+
+Abre `/interactions` e introduce la clave en el formulario HTTPS, no en la URL. La sesión dura 30 minutos, se invalida al cerrar sesión y no se usa un perfil autenticado para registrar telemetría. El panel mantiene filtros, paginación, estadísticas y confirmación de borrado por evento, visitante o histórico. La base retiene recibos de deduplicación durante 24 horas. La purga física es oportunista cuando se usa la API, nunca mediante pings periódicos. Las filas fuera de retención no se muestran; las copias y backups conservan su propia caducidad.
+
+La implementación no certifica cumplimiento del RGPD. Antes de publicar, el responsable debe revisar la base jurídica, la información al visitante, la conservación real, los encargados de tratamiento y el canal de derechos.
 
 ## Comprobaciones y fuentes
 
 ```sh
+npm ci
 npm run lint
 npm run typecheck
 npm run build
-node --test scripts/check-contact.mjs
-node scripts/check-interactions.mjs
 ```
 
-Las pruebas de interacciones ejecutan la compilación ya generada, abren un puerto local y crean una base temporal separada. No necesitan una clave real. Las pruebas del formulario comprueban validación y límites, no envían correo real.
+Crea bases PostgreSQL **locales y desechables** separadas con nombres `portfolio_test_*`. Para contacto, aplica `node scripts/migrate.mjs` con `INTERACTIONS_DATABASE_URL` de la base de contacto y ejecuta `PORTFOLIO_TEST_DATABASE_URL=… node --test scripts/check-contact.mjs`; se usa un servidor de correo de prueba. Para integración, proporciona una base vacía distinta con `PORTFOLIO_TEST_DATABASE_URL=… node scripts/check-interactions.mjs`; el script aplica el esquema e importa datos sintéticos.
 
-`scripts/check-browser.mjs` usa Chromium instalado mediante CDP; no descarga un navegador. Arranca Chromium con un perfil aislado y `--remote-debugging-port=19328` (en headless sin GPU, `--use-angle=swiftshader --enable-unsafe-swiftshader`), y una compilación del portfolio con `PORTFOLIO_ORIGIN=http://localhost:19327`, `PORT=19327` y una base de prueba separada. Ejecuta:
+Para Chromium, arranca una compilación del portfolio con `PORT=19327`, `PORTFOLIO_ORIGIN=http://localhost:19327` y una base de navegador separada. Arranca Chromium con perfil aislado y `--remote-debugging-port=19328` (en headless sin GPU, `--use-angle=swiftshader --enable-unsafe-swiftshader`):
 
 ```sh
-PORTFOLIO_TEST_URL=http://localhost:19327 \
-CHROMIUM_CDP=http://127.0.0.1:19328 \
-PORTFOLIO_SCREENSHOTS=../capturas-teclado \
-node scripts/check-browser.mjs
+PORTFOLIO_TEST_URL=http://localhost:19327 CHROMIUM_CDP=http://127.0.0.1:19328 \
+  node scripts/check-browser.mjs --independence
+PORTFOLIO_TEST_URL=http://localhost:19327 CHROMIUM_CDP=http://127.0.0.1:19328 \
+  node scripts/check-browser.mjs
 ```
 
-Para probar la confirmación administrativa en el navegador, apunta `PORTFOLIO_TEST_ADMIN_KEY_FILE` a un fichero privado que contenga solo la clave de la **instancia de prueba**. La prueba confirma la eliminación de un evento que ella misma registra.
+La primera comprobación simula siete fallos de telemetría sin usar la base. La segunda verifica la interfaz y WebGL; `PORTFOLIO_SCREENSHOTS=…` activa capturas. Con `PORTFOLIO_TEST_ADMIN_KEY_FILE` apuntando a un archivo privado con la clave de la **instancia aislada de prueba**, comprueba el panel y la eliminación de un evento creado por la prueba.
 
 - [Fuentes profesionales, certificados y capturas](FUENTES.md).
 - [Análisis de la referencia visual](REFERENCIA.md).

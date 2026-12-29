@@ -1,9 +1,7 @@
 import type { Metadata } from "next";
-import { headers } from "next/headers";
 import { ThemeProvider } from "next-themes";
 import ElasticCursor from "@/components/elastic-cursor";
 import { profile } from "@/data/portfolio";
-import { analyticsBlocked, SITE_ORIGIN_HEADER } from "@/lib/portfolio-telemetry-ingress.mjs";
 import "./globals.css";
 
 const title = `${profile.name} · Seguridad ofensiva`;
@@ -16,11 +14,9 @@ export const metadata: Metadata = {
   openGraph: { type: "website", locale: "es_ES", title, description },
 };
 
-export default async function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
-  const request = await headers();
-  const analytics = request.has(SITE_ORIGIN_HEADER) && !analyticsBlocked(request) ? "on" : "off";
+export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
   return (
-    <html lang="es" data-analytics={analytics} suppressHydrationWarning>
+    <html lang="es" suppressHydrationWarning>
       <body><ThemeProvider attribute="data-theme" defaultTheme="system" enableSystem><ElasticCursor />{children}</ThemeProvider></body>
     </html>
   );

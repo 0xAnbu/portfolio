@@ -9,32 +9,58 @@ const cdp = process.env.CHROMIUM_CDP ?? "http://127.0.0.1:19328";
 const output = process.env.PORTFOLIO_SCREENSHOTS;
 const lan = new URL(origin).hostname === "portfolio-http.test"; // Mapped to loopback by the test Chromium.
 assert(lan || ["localhost", "127.0.0.1"].includes(new URL(origin).hostname), "Usa un servidor de prueba local aislado.");
+const telemetry = `${origin}/api/interactions`;
+const adminKeyFile = process.env.PORTFOLIO_TEST_ADMIN_KEY_FILE;
 const target = await (await fetch(`${cdp}/json/new?about:blank`, { method: "PUT" })).json();
 const socket = new WebSocket(target.webSocketDebuggerUrl);
 await once(socket, "open");
 const pending = new Map(), errors = [], events = [], external = new Set();
+const eventRequests = new Map(), acknowledged = new Set();
 let sequence = 0;
 socket.addEventListener("message", ({ data }) => {
   const message = JSON.parse(data);
   if (message.id) {
-    const [resolve, reject] = pending.get(message.id);
+    const request = pending.get(message.id);
+    if (!request) return;
     pending.delete(message.id);
-    if (message.error) reject(new Error(message.error.message)); else resolve(message.result);
+    clearTimeout(request.timer);
+    if (message.error) request.reject(new Error(message.error.message)); else request.resolve(message.result);
   }
   if (message.method === "Runtime.exceptionThrown") errors.push(message.params.exceptionDetails.text);
+  if (message.method === "Runtime.consoleAPICalled" && message.params.type === "error") {
+    errors.push(message.params.args.map(({ value, description }) => value ?? description).join(" "));
+  }
   if (message.method === "Log.entryAdded" && message.params.entry.level === "error") {
-    errors.push(message.params.entry.text);
+    const { source, url, text } = message.params.entry;
+    // DevTools reports HTTP and transport failures independently of app logging.
+    const expectedNetwork = source === "network" && (url === telemetry ||
+      (url === `${origin}/interactions` && adminKeyFile && /\b401\b/.test(text)));
+    if (!expectedNetwork) errors.push(text);
   }
   if (message.method === "Network.requestWillBeSent") {
     const request = message.params.request;
     if (request.url.startsWith("http") && new URL(request.url).origin !== origin) external.add(new URL(request.url).origin);
-    if (request.url === `${origin}/api/interactions` && request.postData) events.push(JSON.parse(request.postData));
+    if (adminKeyFile && request.url === telemetry && request.postData) {
+      const event = JSON.parse(request.postData);
+      events.push(event);
+      eventRequests.set(message.params.requestId, event.eventId);
+    }
+  }
+  if (message.method === "Network.responseReceived" || message.method === "Network.loadingFailed") {
+    const { requestId, response } = message.params;
+    const eventId = eventRequests.get(requestId);
+    if (eventId && response?.status === 204) acknowledged.add(eventId);
+    eventRequests.delete(requestId);
   }
 });
 function call(method, params = {}) {
   const id = ++sequence;
   return new Promise((resolve, reject) => {
-    pending.set(id, [resolve, reject]);
+    const timer = setTimeout(() => {
+      pending.delete(id);
+      reject(new Error(`Chromium no respondió a ${method}.`));
+    }, 10_000);
+    pending.set(id, { resolve, reject, timer });
     socket.send(JSON.stringify({ id, method, params }));
   });
 }
@@ -43,13 +69,15 @@ async function ev(expression) {
   if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
   return result.value;
 }
-async function until(expression, attempts = 75) {
+async function waitFor(predicate, description, attempts = 75) {
   for (let attempt = 0; attempt < attempts; attempt++) {
-    if (await ev(expression)) return;
+    const result = await predicate();
+    if (result) return result;
     await delay(40);
   }
-  throw new Error(`Condición no alcanzada: ${expression}`);
+  throw new Error(`Condición no alcanzada: ${description}`);
 }
+const until = (expression, attempts) => waitFor(() => ev(expression), expression, attempts);
 const $ = (selector) => `document.querySelector(${JSON.stringify(selector)})`;
 const settled = () => ev("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))");
 async function mouse(type, { x, y }, down = false) {
@@ -165,7 +193,6 @@ async function scrollPage(progress) {
 const contained = ([l,t,r,b], [L,T,R,B]) => l >= L-1 && t >= T-1 && r <= R+1 && b <= B+1;
 const disjoint = ([l,t,r,b], [L,T,R,B]) => r <= L + 1 || R <= l + 1 || b <= T + 1 || B <= t + 1;
 const node = id => `.topology-node[href="#${id}"]`;
-const nodeEvents = () => events.filter(event=>event.type === "topology" && event.target === "nodo");
 async function motionBounds() {
   const frame = await geometry();
   assert.equal(frame.scrollWidth, frame.width);
@@ -366,14 +393,13 @@ async function footer() {
   const footer = $(".site-footer");
   assert.deepEqual(await ev(`[${footer}.textContent.trim(), ${footer}.querySelectorAll('a,button').length]`),
     ["© 2026 Javier Palacios. All rights reserved.", 0]);
-  const { cookies } = await call("Network.getCookies", { urls: [origin] });
   const visitor = lan ? "portfolio-visitor" : "__Host-portfolio-visitor";
-  const issued = cookies.find(cookie => cookie.name === visitor);
+  const getVisitor = async () => (await call("Network.getCookies", { urls: [origin] })).cookies.find(cookie => cookie.name === visitor);
+  const issued = await waitFor(getVisitor, "cookie de la visita después de hidratar", 125);
   assert(issued?.secure === !lan && issued.httpOnly);
   assert.equal(await ev("navigator.userActivation.hasBeenActive"), false);
-  assert.equal(await ev("document.documentElement.dataset.analytics"), "on");
   await navigate("/", `!!${$('.site-footer')}`);
-  const returning = (await call("Network.getCookies", { urls: [origin] })).cookies.find(cookie => cookie.name === visitor);
+  const returning = await getVisitor();
   assert(returning && returning.value === issued.value);
   assert.equal(await ev("document.documentElement.scrollWidth"), 390, "El pie desborda en móvil");
   console.log("Pie de página en texto plano y UUID de primera carga verificados en móvil, sin clics.");
@@ -381,7 +407,6 @@ async function footer() {
 
 async function interactions() {
   await viewport(1366, 768, false, "dark", false);
-  assert.equal(await ev("document.documentElement.dataset.analytics"), "on");
   await ready();
   await call("Emulation.setEmulatedMedia",{features:[{name:"prefers-color-scheme",value:"dark"},{name:"prefers-reduced-motion",value:"reduce"}]});
   await mouse("mouseMoved",{x:500,y:82});
@@ -488,6 +513,7 @@ async function interactions() {
   await until("scrollY > 50");
   await until("window.scrollSettled === true");
   sameGeometry(touchNeutral,await rendered(),"El scroll táctil giró el teclado");
+  const beforeSelection = events.length;
   await touch((await rendered()).caps.proyectos);
   await until("location.hash === '#proyectos'");
   await until(`${$(node('proyectos'))}.getAttribute('aria-current') === 'location'`);
@@ -495,12 +521,22 @@ async function interactions() {
   await call("Emulation.setTouchEmulationEnabled", { enabled:false });
   await snapshot("movil-oscuro-proyectos");
 
-  if (process.env.PORTFOLIO_TEST_ADMIN_KEY_FILE) {
-    const key = (await readFile(process.env.PORTFOLIO_TEST_ADMIN_KEY_FILE,"utf8")).trim();
-    const selected = nodeEvents().at(-1);
-    assert(selected, "La selección de nodo no registró un evento");
+  if (adminKeyFile) {
+    const key = (await readFile(adminKeyFile, "utf8")).trim();
+    const selected = await waitFor(() => {
+      for (let i = beforeSelection; i < events.length; i++) {
+        const event = events[i];
+        if (event.type === "topology" && event.target === "nodo" && event.section === "proyectos" && acknowledged.has(event.eventId)) return event;
+      }
+    }, "selección de Proyectos guardada");
     await viewport(1366,768,false,"light",true);
-    await navigate(`/interactions?q=${encodeURIComponent(key)}`, `location.pathname === '/interactions' && !location.search && !!${$('#visitantes')}`);
+    await navigate("/interactions", `location.pathname === '/interactions' && !location.search && !!${$('input[name="key"]')}`);
+    await ev(`(() => {
+      const input = ${$('input[name="key"]')};
+      input.value = ${JSON.stringify(key)};
+      input.form.requestSubmit();
+    })()`);
+    await until(`location.pathname === '/interactions' && !location.search && !!${$('#visitantes')}`);
     await typography();
     const checkbox = `input[name="ref"][value="${selected.eventId}"]`;
     await moments(checkbox);
@@ -560,6 +596,109 @@ async function loading() {
   console.log("Carga local: logo durante la espera, seis teclas después y navegación sin reflujo del lienzo.");
 }
 
+async function independence() {
+  const referrer = "https://referrer.example/private?not-for-telemetry=1#fragment";
+  const { identifier } = await call("Page.addScriptToEvaluateOnNewDocument", {
+    source: `Object.defineProperty(document, 'referrer', { value: ${JSON.stringify(referrer)} })`,
+  });
+  const scenarios = [
+    { name: "API deshabilitada", responses: [404], visits: 1 },
+    { name: "API lenta", responses: [null, 204], visits: 2 },
+    { name: "API con error 500", responses: [500], visits: 3 },
+    { name: "API limitada (429)", responses: [429], visits: 3 },
+    { name: "API bloqueada", responses: ["BlockedByClient"], visits: 3 },
+    { name: "base de datos inaccesible (503)", responses: [503], visits: 3 },
+    { name: "API intermitente", responses: [503, "ConnectionReset", 204], visits: 3 },
+  ];
+  let state;
+  const intercept = ({ data }) => {
+    const message = JSON.parse(data);
+    if (message.method !== "Fetch.requestPaused") return;
+    const { requestId, request } = message.params;
+    const current = state;
+    try {
+      assert.equal(request.method, "POST");
+      const event = JSON.parse(request.postData);
+      const { attempts, responses } = current;
+      const index = attempts.push({ event, at: performance.now() }) - 1;
+      const response = responses[Math.min(index, responses.length - 1)];
+      if (response === null) return; // Stay paused until the client's own timeout.
+      const resolution = typeof response === "string"
+        ? call("Fetch.failRequest", { requestId, errorReason: response })
+        : call("Fetch.fulfillRequest", {
+          requestId, responseCode: response,
+          responseHeaders: response === 429 ? [{ name: "Retry-After", value: "1" }] : [],
+        });
+      void resolution.catch(error => current.failures.push(error));
+    } catch (error) {
+      current.failures.push(error);
+      void call("Fetch.failRequest", { requestId, errorReason: "Failed" }).catch(() => {});
+    }
+  };
+  socket.addEventListener("message", intercept);
+  await call("Fetch.enable", { patterns: [{ urlPattern: telemetry }] });
+  try {
+    await call("Emulation.setDeviceMetricsOverride", { width: 1366, height: 768, deviceScaleFactor: 1, mobile: false });
+    await call("Emulation.setEmulatedMedia", { features: [
+      { name: "prefers-color-scheme", value: "light" },
+      { name: "prefers-reduced-motion", value: "reduce" },
+    ] });
+    for (const [index, scenario] of scenarios.entries()) {
+      state = { ...scenario, attempts: [], failures: [] };
+      const path = `/?independence=${index}`;
+      await navigate(path, `location.search === ${JSON.stringify(`?independence=${index}`)} && !!${$('.theme-switch')}`);
+
+      const beforeTheme = await ev("document.documentElement.dataset.theme");
+      await click(".theme-switch");
+      await until(`document.documentElement.dataset.theme !== ${JSON.stringify(beforeTheme)}`);
+      await ready();
+      await ev(`${$(node('habilidades'))}.focus()`);
+      await enter();
+      await until(`location.hash === '#habilidades' && ${$(node('habilidades'))}.getAttribute('aria-current') === 'location'`);
+
+      if (index === 0) {
+        const preview = ".project-card .project-preview img";
+        await moments(".project-card summary");
+        await click(".project-card summary");
+        await until(`${$(preview)}.complete && ${$(preview)}.naturalWidth > 0`);
+        assert(await ev(`${$(preview)}.currentSrc === ${$(preview)}.closest('a').href`), "La captura no usa el recurso estático original");
+        await waitFor(() => state.attempts.length, scenario.name);
+        await delay(450); // Also catch a later section event accidentally re-opening a disabled API.
+        assert.equal(state.attempts.length, 1, scenario.name);
+      } else {
+        await waitFor(() => state.attempts.some(({ event }) => event.type !== "visit"), scenario.name, 175);
+      }
+      const { attempts } = state;
+      const firstVisit = attempts[0];
+      assert.equal(firstVisit.event.type, "visit", scenario.name);
+      assert.equal(firstVisit.event.referer, "https://referrer.example");
+      assert.match(firstVisit.event.eventId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+      const visits = attempts.filter(({ event }) => event.type === "visit");
+      assert.equal(visits.length, scenario.visits, scenario.name);
+      assert(visits.every(({ event }, i) => event.eventId === firstVisit.event.eventId && attempts[i] === visits[i]),
+        `${scenario.name}: los reintentos cambiaron el UUID o adelantaron otra interacción`);
+      if (scenario.responses[0] === 429) {
+        assert(visits.every(({ at }, i) => i === 0 || at - visits[i - 1].at >= 950), "El cliente ignoró Retry-After");
+        assert(attempts[visits.length].at - visits.at(-1).at >= 950, "El siguiente evento ignoró Retry-After");
+      }
+      if (scenario.responses.at(-1) === 204) {
+        await waitFor(() => attempts.some(({ event }) => event.type === "theme"), `${scenario.name}: interacción enviada después de recuperar la API`);
+      }
+      if (scenario.responses[0] === null) {
+        assert(visits[1].at - visits[0].at >= 1_950, "La segunda solicitud adelantó la solicitud lenta");
+      }
+      await call("Page.navigate", { url: "about:blank" });
+      await until("location.href === 'about:blank'");
+      assert.deepEqual(state.failures, []);
+      console.log(`Portada independiente: ${scenario.name}.`);
+    }
+  } finally {
+    socket.removeEventListener("message", intercept);
+    await call("Fetch.disable");
+    await call("Page.removeScriptToEvaluateOnNewDocument", { identifier });
+  }
+}
+
 async function full() {
   for (const [width, height, mode] of [[390,844,"dark"],[768,1024,"light"],[1366,768,"light"],[1920,1080,"dark"]]) {
     await viewport(width, height, width <= 768, mode, true);
@@ -599,12 +738,11 @@ async function full() {
   await interactions();
 }
 
-try {
-  await Promise.all(["Page.enable", "Runtime.enable", "Log.enable", "Network.enable"].map(method => call(method)));
-  await call("Storage.clearDataForOrigin", { origin, storageTypes:"cookies,local_storage" });
+async function visual() {
   if (process.argv.includes("--sound")) await firstTouchSound();
   else if (process.argv.includes("--footer")) await footer();
   else if (process.argv.includes("--tuning")) await tuning();
+  else if (process.argv.includes("--interactions")) await interactions();
   else {
     if (!process.argv.includes("--loading")) { await full(); await tuning(); await firstTouchSound(); }
     await loading();
@@ -623,6 +761,19 @@ try {
   await click(node("proyectos"));
   await until("location.hash === '#proyectos'");
   console.log("Sin WebGL: enlaces alternativos visibles y navegación funcional.");
+}
+
+try {
+  await Promise.all(["Page.enable", "Runtime.enable", "Log.enable", "Network.enable"].map(method => call(method)));
+  await call("Page.bringToFront");
+  await call("Storage.clearDataForOrigin", { origin, storageTypes:"cookies,local_storage" });
+  if (process.argv.includes("--independence")) {
+    await independence();
+    assert.deepEqual(errors, []);
+    assert.deepEqual([...external], [], "La portada solicitó recursos a terceros");
+  } else {
+    await visual();
+  }
 } finally {
   socket.close();
   await fetch(`${cdp}/json/close/${target.id}`);

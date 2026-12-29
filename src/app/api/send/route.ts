@@ -1,13 +1,13 @@
-import { isIP } from "node:net";
 import { Resend } from "resend";
 
-import { CLIENT_IP_HEADER } from "../../../lib/portfolio-telemetry-ingress.mjs";
+import { requestContext, sameOrigin } from "../../../lib/portfolio-telemetry-ingress.mjs";
+import { boundedText } from "../../../lib/portfolio-telemetry-body.ts";
+import { consumeRateLimit } from "../../../lib/portfolio-telemetry-db.ts";
+
+export const runtime = "nodejs";
+export const maxDuration = 15;
 
 const MAX_BODY_BYTES = 24 * 1024;
-const MAX_TRACKED_CLIENTS = 4096;
-const RATE_LIMIT_MAX = 3;
-const RATE_LIMIT_WINDOW_MS = 60_000;
-const rateLimit = new Map<string, { count: number; resetAt: number }>();
 
 const emailAddress = /^[a-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
 
@@ -17,37 +17,17 @@ function contactField(value: unknown, min: number, max: number): string | undefi
   if (trimmed.length >= min && trimmed.length <= max) return trimmed;
 }
 
-function retryAfter(ip: string): number | undefined {
-  const now = Date.now();
-  for (const [key, entry] of rateLimit) {
-    if (entry.resetAt > now) break;
-    rateLimit.delete(key);
-  }
-
-  const entry = rateLimit.get(ip);
-  if (entry) {
-    if (entry.count >= RATE_LIMIT_MAX) return Math.ceil((entry.resetAt - now) / 1000);
-    entry.count++;
-  } else {
-    if (rateLimit.size >= MAX_TRACKED_CLIENTS) {
-      const oldest = rateLimit.values().next().value!;
-      return Math.ceil((oldest.resetAt - now) / 1000);
-    }
-    rateLimit.set(ip, { count: 1, resetAt: now + RATE_LIMIT_WINDOW_MS });
-  }
-}
-
-function failure(status: number, error: string, headers?: HeadersInit) {
+function failure(status: number, error: string, retryAfter?: number) {
+  const headers = new Headers({ "Cache-Control": "no-store" });
+  if (retryAfter !== undefined) headers.set("Retry-After", String(retryAfter));
   return Response.json({ error }, { status, headers });
 }
 
 export async function POST(req: Request) {
-  const clientIp = req.headers.get(CLIENT_IP_HEADER) ?? "";
-  if (process.env.PORTFOLIO_SERVER_ACTIVE !== "1" || !isIP(clientIp)) {
-    return failure(503, "El formulario no está disponible.");
-  }
-  const origin = process.env.PORTFOLIO_ORIGIN;
-  if (!origin || req.headers.get("origin") !== origin) {
+  const context = requestContext(req.headers);
+  if (!context) return failure(503, "El formulario no está disponible.");
+  const canonical = process.env.PORTFOLIO_ORIGIN;
+  if (!sameOrigin(req.headers, context.origin) || (canonical && context.origin !== canonical)) {
     return failure(403, "Origen no permitido.");
   }
 
@@ -63,35 +43,20 @@ export async function POST(req: Request) {
     return failure(413, "La solicitud es demasiado grande.");
   }
 
-  const retry = retryAfter(clientIp);
+  let retry: number | undefined;
+  try { retry = await consumeRateLimit("contact", context.ip, 3, 120, 60_000); }
+  catch { return failure(503, "El formulario no está disponible."); }
   if (retry !== undefined) {
-    return failure(429, "Demasiados intentos. Espera un momento antes de volver a intentarlo.", {
-      "Retry-After": String(retry),
-    });
+    return failure(429, "Demasiados intentos. Espera un momento antes de volver a intentarlo.", retry);
   }
-
-  if (!req.body) return failure(400, "Solicitud no válida.");
-  const reader = req.body.getReader();
-  const decoder = new TextDecoder("utf-8", { fatal: true });
+  const text = await boundedText(req, MAX_BODY_BYTES);
+  if ("status" in text) return text.status === 413 ? failure(413, "La solicitud es demasiado grande.") :
+    failure(400, "Solicitud no válida.");
   let body: unknown;
   try {
-    let bytes = 0;
-    let json = "";
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      bytes += value.byteLength;
-      if (bytes > MAX_BODY_BYTES) {
-        void reader.cancel().catch(() => {});
-        return failure(413, "La solicitud es demasiado grande.");
-      }
-      json += decoder.decode(value, { stream: true });
-    }
-    body = JSON.parse(json + decoder.decode());
+    body = JSON.parse(text.text);
   } catch {
     return failure(400, "Solicitud no válida.");
-  } finally {
-    reader.releaseLock();
   }
 
   if (!body || typeof body !== "object" || Array.isArray(body)) {
@@ -113,7 +78,7 @@ export async function POST(req: Request) {
       subject: "Nuevo mensaje del portafolio",
       text: `Nombre: ${fullName}\nCorreo: ${email}\n\n${message}`,
     });
-    if (!error) return Response.json({ ok: true });
+    if (!error) return Response.json({ ok: true }, { headers: { "Cache-Control": "no-store" } });
   } catch {
     // Do not expose provider errors or submitted content.
   }

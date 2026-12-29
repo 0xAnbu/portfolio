@@ -1,11 +1,10 @@
-import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { timingSafeEqual } from "node:crypto";
 import { isIP } from "node:net";
 
 export const CLIENT_IP_HEADER = "x-portfolio-client-ip";
 export const SITE_ORIGIN_HEADER = "x-portfolio-site-origin";
 export const SECURE_COOKIES_HEADER = "x-portfolio-secure-cookies";
-export const DASHBOARD_HEADER = "x-portfolio-dashboard";
-export const DASHBOARD_CSRF_HEADER = "x-portfolio-dashboard-csrf";
+const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
 export const DASHBOARD_HEADERS = {
   "Cache-Control": "no-store",
   "X-Robots-Tag": "noindex, nofollow",
@@ -18,26 +17,24 @@ const SESSION_COOKIE = "__Host-portfolio-interactions";
 const SECURE_VISITOR_COOKIE = "__Host-portfolio-visitor";
 const HTTP_VISITOR_COOKIE = "portfolio-visitor";
 const VISITOR_SECONDS = 90 * 86_400;
-const SESSION_SECONDS = 30 * 60;
+export const SESSION_SECONDS = 30 * 60;
 
 /** @param {unknown} value @returns {value is string} */
 export function isUuid(value) {
   return typeof value === "string" && /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/.test(value);
 }
 
-/** @param {{get(name: string): string | null}} headers */
-export function visitorFromRequest(headers) {
-  if (!headers.get(SITE_ORIGIN_HEADER)) return null;
-  const pattern = headers.get(SECURE_COOKIES_HEADER) === "1"
+/** @param {Headers} headers @param {boolean} secure */
+export function visitorFromRequest(headers, secure) {
+  const pattern = secure
     ? /(?:^|;\s*)__Host-portfolio-visitor=([^;]*)(?:;|$)/
     : /(?:^|;\s*)portfolio-visitor=([^;]*)(?:;|$)/;
   const value = pattern.exec(headers.get("cookie") ?? "")?.[1];
   return isUuid(value) ? value : null;
 }
 
-/** @param {{get(name: string): string | null}} headers @param {string} visitor */
-export function visitorCookie(headers, visitor) {
-  const secure = headers.get(SECURE_COOKIES_HEADER) === "1";
+/** @param {string} visitor @param {boolean} secure */
+export function visitorCookie(visitor, secure) {
   const name = secure ? SECURE_VISITOR_COOKIE : HTTP_VISITOR_COOKIE;
   return `${name}=${visitor}; Path=/; HttpOnly;${secure ? " Secure;" : ""} SameSite=Lax; Max-Age=${VISITOR_SECONDS}`;
 }
@@ -47,9 +44,9 @@ export function telemetryUserAgent(value) {
   return value?.slice(0, 384).replaceAll(/[\p{Cc}]/gu, "").trim() || null;
 }
 
-/** @param {{get(name: string): string | null}} headers */
-export function analyticsBlocked(headers) {
-  return headers.get(DASHBOARD_HEADER) === "1" || headers.get("sec-gpc") === "1" || headers.get("dnt") === "1";
+/** @param {Headers} headers */
+export function privacyRequested(headers) {
+  return headers.get("sec-gpc") === "1" || headers.get("dnt") === "1";
 }
 
 /** @param {string | undefined} value */
@@ -66,6 +63,41 @@ export function normalizeIp(value) {
   const high = Number.parseInt(mapped[1], 16);
   const low = Number.parseInt(mapped[2], 16);
   return `${high >> 8}.${high & 255}.${low >> 8}.${low & 255}`;
+}
+
+/** @param {string | null | undefined} host @param {string | null | undefined} protocol */
+export function siteUrl(host, protocol) {
+  if (!host || !/^(?:\[[\da-f:.]+\]|[a-z\d.-]+)(?::\d+)?$/i.test(host)) return null;
+  return URL.parse(`${protocol === "https" ? "https" : "http"}://${host}`);
+}
+
+/** @param {URL | null} site @param {string | undefined} ip */
+export function secureContext(site, ip) {
+  return Boolean(site && (site.protocol === "https:" ||
+    (LOOPBACK.has(site.hostname) && (ip === "127.0.0.1" || ip === "::1"))));
+}
+
+/** @param {Headers} headers */
+export function requestContext(headers) {
+  if (process.env.VERCEL === "1" && process.env.VERCEL_ENV !== "development") {
+    // The Vercel edge sets this dedicated header independently of x-forwarded-for.
+    const ip = normalizeIp(headers.get("x-vercel-forwarded-for") ?? undefined);
+    const site = siteUrl(headers.get("host"), "https");
+    return ip && site ? { ip, origin: site.origin, secure: true } : null;
+  }
+  if (process.env.PORTFOLIO_SERVER_ACTIVE !== "1") return null;
+  const ip = normalizeIp(headers.get(CLIENT_IP_HEADER) ?? undefined);
+  const origin = headers.get(SITE_ORIGIN_HEADER);
+  return ip && origin ? { ip, origin, secure: headers.get(SECURE_COOKIES_HEADER) === "1" } : null;
+}
+
+/** @param {Headers} headers @param {string} origin @param {boolean} [privateForm] */
+export function sameOrigin(headers, origin, privateForm = false) {
+  const source = headers.get("origin");
+  const site = headers.get("sec-fetch-site");
+  return site !== "cross-site" && (source === origin ||
+    // no-referrer may produce an opaque Origin for same-origin HTML forms.
+    (privateForm && (source === null || source === "null") && site === "same-origin"));
 }
 
 /** @param {string | undefined} value */
@@ -89,59 +121,19 @@ export function portfolioOrigin(value, defaultPort) {
   throw new Error("PORTFOLIO_ORIGIN debe ser un origen HTTP(S), sin ruta, credenciales ni consulta.");
 }
 
-/** @param {number} perIp @param {number} total @param {number} windowMs */
-export function createRateLimit(perIp, total, windowMs) {
-  const counts = new Map();
-  let window = 0;
-  let used = 0;
-
-  /** @param {string} ip */
-  return (ip) => {
-    const current = Math.floor(Date.now() / windowMs);
-    if (window !== current) {
-      counts.clear();
-      window = current;
-      used = 0;
-    }
-    if (used >= total) return false;
-    const count = counts.get(ip) ?? 0;
-    if (count >= perIp) return false;
-    counts.set(ip, count + 1);
-    used += 1;
-    return true;
-  };
+/** @param {Headers} headers */
+export function sessionToken(headers) {
+  return /(?:^|;\s*)__Host-portfolio-interactions=([0-9a-f]{64})(?:;|$)/.exec(headers.get("cookie") ?? "")?.[1];
 }
 
-/** @param {string} value */
-const digest = (value) => createHash("sha256").update(value).digest();
+/** @param {string} token */
+export function sessionCookie(token) {
+  return `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${token ? SESSION_SECONDS : 0}`;
+}
 
-/** @param {string | undefined} key */
-export function createDashboardAccess(key) {
-  if (key && key.length > 512) throw new Error("INTERACTIONS_DASHBOARD_KEY supera el límite de longitud.");
-  const expected = key ? digest(key) : undefined;
-  const signingKey = expected ? randomBytes(32) : undefined;
-  const allowAttempt = createRateLimit(8, 120, 5 * 60_000);
-
-  /** @param {string} expiry */
-  const sign = (expiry) => createHmac("sha256", signingKey).update(expiry).digest();
-
-  return {
-    /** @param {string} ip @param {string[]} keys */
-    start(ip, keys) {
-      if (!expected || !allowAttempt(ip) || keys.length !== 1 || keys[0].length > 512 ||
-          !timingSafeEqual(digest(keys[0]), expected)) return undefined;
-      const expiry = String(Math.floor(Date.now() / 1000) + SESSION_SECONDS);
-      const payload = `${expiry}.${randomBytes(16).toString("hex")}`;
-      const value = `${payload}.${sign(payload).toString("hex")}`;
-      return `${SESSION_COOKIE}=${value}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${SESSION_SECONDS}`;
-    },
-    /** @param {string | undefined} header */
-    csrf(header) {
-      if (!expected || !header) return;
-      const match = /(?:^|;\s*)__Host-portfolio-interactions=((\d{10})\.[0-9a-f]{32})\.([0-9a-f]{64})(?:;|$)/.exec(header);
-      if (!match || Number(match[2]) <= Math.floor(Date.now() / 1000) ||
-          !timingSafeEqual(sign(match[1]), Buffer.from(match[3], "hex"))) return;
-      return sign(`csrf:${match[1]}`).toString("hex");
-    },
-  };
+/** @param {string} a @param {string} b */
+export function safeEqual(a, b) {
+  const left = Buffer.from(a);
+  const right = Buffer.from(b);
+  return left.length === right.length && timingSafeEqual(left, right);
 }

@@ -20,7 +20,7 @@ const targets: Partial<Record<EventType, readonly string[]>> = {
   contact: ["linkedin", "github", "formulario", "enviado"],
 };
 
-const fields = ["eventId", "type", "section", "target", "path"];
+const fields = ["eventId", "type", "section", "target", "path", "referer"];
 
 export function isEventType(value: unknown): value is EventType {
   return (EVENT_TYPES as readonly unknown[]).includes(value);
@@ -44,12 +44,14 @@ export function externalReferrer(value: string | null, origin: string): string |
   return null;
 }
 
-export function parseEvent(value: unknown) {
+export function parseEvent(value: unknown, origin: string) {
   if (!value || typeof value !== "object" || Array.isArray(value) ||
       Object.keys(value).some((key) => !fields.includes(key))) return null;
-  const { eventId, type, section, target, path = "/" } = value as Record<string, unknown>;
-  if (!isUuid(eventId) || !isEventType(type) || type === "visit" || type === "pageview" ||
+  const { eventId, type, section, target, path = "/", referer } = value as Record<string, unknown>;
+  if (!isUuid(eventId) || !isEventType(type) || type === "pageview" ||
       (section !== undefined && !isSection(section)) || path !== "/") return null;
+  if (type === "visit" ? section !== undefined || (referer !== undefined && typeof referer !== "string") :
+    referer !== undefined) return null;
   if (Boolean(targets[type]) !== (target !== undefined) ||
       (target !== undefined && (typeof target !== "string" || !targets[type]?.includes(target)))) return null;
   if ((type === "section" || type === "navigation" || type === "topology") && !section) return null;
@@ -60,6 +62,6 @@ export function parseEvent(value: unknown) {
     section: section ?? null,
     target: target ?? null,
     path,
-    referer: null,
+    referer: typeof referer === "string" ? externalReferrer(referer, origin) : null,
   };
 }
