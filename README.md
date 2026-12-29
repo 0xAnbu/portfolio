@@ -27,6 +27,19 @@ Para validar la compilación local con esa misma configuración, detén `dev`, e
 - `src/app/api/interactions/`, `src/app/api/send/` y `src/app/interactions/`: funciones Node.js en `fra1` para telemetría, contacto por Resend y panel. `src/lib/` contiene validación, sesiones, límites distribuidos y consultas PostgreSQL. No hay servidor Node permanente ni middleware global en Vercel.
 - `migrations/`: esquema versionado. Los datos se guardan en PostgreSQL, no en los despliegues. El panel y los endpoints devuelven `Cache-Control: no-store`; el panel no se indexa.
 
+```
+npx vercel login
+
+cd portfolio-repo
+npx --yes vercel@69.10.0 link --yes --scope acme-e8bc --project portfolio-javier-palacios
+npx --yes vercel@69.10.0 deploy --prod --skip-domain --scope acme-e8bc --yes
+# https://portfolio-javier-palacios-aauzn7xes-acme-e8bc.vercel.app
+
+DEPLOYMENT='https://portfolio-javier-palacios-aauzn7xes-acme-e8bc.vercel.app'
+npx --yes vercel@69.10.0 promote "$DEPLOYMENT" --scope acme-e8bc --yes
+``` 
+
+
 ### Entornos y secretos
 
 | Variable | Uso |
