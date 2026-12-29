@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { headers } from "next/headers";
 import { ThemeProvider } from "next-themes";
+import ElasticCursor from "@/components/elastic-cursor";
 import { profile } from "@/data/portfolio";
 import { analyticsBlocked, visitorFromCookie } from "@/lib/portfolio-telemetry-ingress.mjs";
 import "./globals.css";
@@ -20,7 +21,7 @@ export default async function RootLayout({ children }: Readonly<{ children: Reac
   const analytics = !analyticsBlocked(request) && visitorFromCookie(request.get("cookie")) ? "on" : "off";
   return (
     <html lang="es" data-analytics={analytics} suppressHydrationWarning>
-      <body><ThemeProvider attribute="data-theme" defaultTheme="system" enableSystem>{children}</ThemeProvider></body>
+      <body><ThemeProvider attribute="data-theme" defaultTheme="system" enableSystem><ElasticCursor />{children}</ThemeProvider></body>
     </html>
   );
 }

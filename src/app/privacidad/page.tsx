@@ -26,7 +26,7 @@ export default async function Privacy() {
       <p>La analítica no se activa por defecto y respeta las señales Global Privacy Control y Do Not Track. Puedes retirar tu permiso y eliminar la cookie aquí; borrar la cookie en el navegador también impide reutilizar ese UUID. La elección de tema se guarda localmente y el área privada utiliza una cookie administrativa distinta.</p>
       <h2>Conservación y acceso</h2>
       <p>Los eventos dejan de mostrarse al cumplir {days} días y se eliminan durante la siguiente revisión horaria o al volver a arrancar el servicio. La información individual solo está disponible en el panel privado. El formulario, cuando está disponible, utiliza Resend para entregar el nombre, correo y mensaje al responsable del sitio.</p>
-      <p>Responsable: {profile.name}. Para consultas sobre el tratamiento de datos, <a href={profile.linkedin} rel="noreferrer">contacta por LinkedIn</a>.</p>
+      <p>Responsable: {profile.name}. Para consultas sobre el tratamiento de datos, <a href={profile.linkedin} target="_blank" rel="noopener noreferrer">contacta por LinkedIn</a>.</p>
     </main>
   );
 }

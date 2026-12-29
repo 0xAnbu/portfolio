@@ -1,6 +1,7 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   poweredByHeader: false,
+  allowedDevOrigins: ["192.168.*.*"],
   async headers() {
     return [{
       source: "/:path*",
@@ -13,4 +14,5 @@ const nextConfig = {
     }];
   },
 };
+
 export default nextConfig;

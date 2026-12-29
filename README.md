@@ -1,6 +1,6 @@
 # Javier Palacios Botejara
 
-Portfolio en español de seguridad ofensiva, pruebas de penetración e investigación de controles para agentes. El mapa de recorrido convierte las secciones en nodos de una placa técnica con perspectiva y profundidad. Sigue visible en escritorio; en móvil se abre desde un panel compacto. Los nodos son enlaces que funcionan con teclado; el mapa refleja la sección activa. Claro y oscuro siguen inicialmente la preferencia del sistema y recuerdan la elección manual.
+Portfolio en español de seguridad ofensiva, pruebas de penetración e investigación de controles para agentes. El mapa de recorrido reutiliza el teclado 3D de Naresh Khatri: cada tecla desplaza suavemente a una sección y la tecla de la sección visible permanece pulsada. Al cargar, el teclado da una vuelta y pulsa las seis teclas sin navegar ni emitir sonido; la introducción se omite con movimiento reducido. El tecleo manual se habilita tras el primer clic o pulsación, según la política del navegador. Se puede girar arrastrando y volver a la posición inicial con **Restablecer vista**. En móvil se abre desde un panel compacto. Los enlaces siguen disponibles con teclado o sin WebGL. Claro y oscuro siguen inicialmente la preferencia del sistema y recuerdan la elección manual.
 
 ## Desarrollo
 
@@ -13,6 +13,27 @@ npm run dev
 ```
 
 Abrir `http://localhost:3000`. Las variables de `.env.local` no se versionan. El contacto directo por LinkedIn y GitHub está disponible sin credenciales; para habilitar el formulario se requieren `RESEND_API_KEY`, `CONTACT_FROM` (remitente de un dominio verificado en Resend) y `CONTACT_TO` (buzón receptor). El navegador no recibe estos valores. El servidor remite el mensaje en texto plano mediante Resend.
+
+## Probar la versión de producción en local
+
+Con el código de este portfolio ya descargado y **Node.js 24 o superior**, ejecuta:
+
+```sh
+cd "$HOME/Development/Portfolio/3d-portfolio"
+npm ci
+npm run build
+
+install -d -m 700 "$HOME/.local/share/portfolio-preview"
+PORT=3000 \
+PORTFOLIO_HOST=127.0.0.1 \
+PORTFOLIO_ORIGIN=http://localhost:3000 \
+INTERACTIONS_DB_PATH="$HOME/.local/share/portfolio-preview/interactions.sqlite" \
+npm start
+```
+
+Deja esa terminal abierta y abre **[http://localhost:3000](http://localhost:3000)** en el navegador (en Linux, también puedes ejecutar `xdg-open http://localhost:3000` desde otra terminal). No hace falta copiar `.env.example` ni configurar Resend para ver el sitio. Si ya hay un servidor de desarrollo abierto en este directorio, deténlo antes de compilar. Para usar otro puerto, cambia también `PORTFOLIO_ORIGIN` y la URL del navegador.
+
+La vista previa utiliza una base distinta de la predeterminada de desarrollo. Para probar registros, concede el permiso en **Privacidad y analítica**. El panel `/interactions` permanece cerrado si no proporcionas `INTERACTIONS_DASHBOARD_KEY` al arrancar.
 
 ## Despliegue
 
@@ -33,7 +54,7 @@ Usar un servidor Node persistente o una VM pequeña; **GitHub Pages no ejecuta e
    No copiar esa configuración detrás de un CDN sin adaptar la cadena de confianza: `{remote_host}` sería el nodo del CDN. El servidor no usa `X-Forwarded-For`. Desactivar logs de URL para el panel privado en cualquier proxy/CDN u observabilidad que esté delante; la primera URL lleva `?q=…`, aunque el navegador se redirige de inmediato.
 4. Ejecutar `npm start` desde el release mediante el supervisor del sistema, con reinicio automático y las variables anteriores. Comprobar `https://<dominio>/`, `/privacidad` y que `/interactions` devuelve 404 sin sesión. Abrir una vez `/interactions?q=<clave>` directamente, sin compartir el enlace. La cookie `HttpOnly`, `Secure`, `SameSite=Lax` dura 30 minutos y deja de ser válida al reiniciar el proceso. La clave no se devuelve en el HTML.
 
-La analítica solo se activa desde **Privacidad y analítica**, que también permite retirar el permiso y quitar la cookie. Se respeta GPC y DNT y se excluye la sesión administrativa. La cookie propia contiene un UUID aleatorio y caduca a los 90 días. El UUID identifica un perfil de navegador, no una IP ni una persona. Una visita empieza con el primer evento o tras 30 minutos de inactividad. Cargas de página y consultas de sección no cuentan como acciones deliberadas. En el mapa se registran acciones como seleccionar un nodo, no pasar el cursor sobre la escena. No se registran pulsaciones, movimientos, contenido de formularios ni consultas del referente.
+La analítica propia está disponible tanto con `npm run dev` como con `npm start`, pero en ambos está desactivada hasta que el navegador da permiso desde **Privacidad y analítica**. `NEXT_TELEMETRY_DISABLED=1` desactiva la telemetría de Next.js, no la del portfolio. Se respeta GPC y DNT y se excluye la sesión administrativa. La cookie propia contiene un UUID aleatorio y caduca a los 90 días. El UUID identifica un perfil de navegador, no una IP ni una persona. Una visita empieza con el primer evento o tras 30 minutos de inactividad. Cargas de página y consultas de sección no cuentan como acciones deliberadas. En el mapa se registran la selección de una tecla, el restablecimiento y cada arrastre completado una sola vez. No se registran `hover`, movimientos del cursor, contenido de formularios ni consultas del referente.
 
 El resumen se consulta sobre el histórico conservado: no hay contadores duplicados. Los filtros seleccionan perfiles con eventos que coinciden; sus cifras cuentan todo lo conservado. El panel permite revisar y confirmar el borrado de eventos, visitantes, todos los perfiles identificados o el histórico completo. Las referencias aleatorias de reintento no identifican a visitantes y se purgan al cumplir 24 horas; evitan volver a insertar eventos recientemente eliminados al recibir un reintento.
 
@@ -72,12 +93,12 @@ node scripts/check-interactions.mjs
 
 Las pruebas de interacciones ejecutan la compilación ya generada, abren un puerto local y crean una base temporal separada. No necesitan una clave real. Las pruebas del formulario comprueban validación y límites, no envían correo real.
 
-`scripts/check-browser.mjs` usa Chromium instalado mediante CDP; no descarga un navegador ni añade dependencias. Arranca Chromium con un perfil aislado y `--remote-debugging-port=19328`, y una compilación del portfolio con `PORTFOLIO_ORIGIN=http://localhost:19327`, `PORT=19327` y una base de prueba separada. Ejecuta:
+`scripts/check-browser.mjs` usa Chromium instalado mediante CDP; no descarga un navegador. Arranca Chromium con un perfil aislado y `--remote-debugging-port=19328` (en headless sin GPU, `--use-angle=swiftshader --enable-unsafe-swiftshader`), y una compilación del portfolio con `PORTFOLIO_ORIGIN=http://localhost:19327`, `PORT=19327` y una base de prueba separada. Ejecuta:
 
 ```sh
 PORTFOLIO_TEST_URL=http://localhost:19327 \
 CHROMIUM_CDP=http://127.0.0.1:19328 \
-PORTFOLIO_SCREENSHOTS=../capturas-revision \
+PORTFOLIO_SCREENSHOTS=../capturas-teclado \
 node scripts/check-browser.mjs
 ```
 
@@ -88,4 +109,4 @@ Para probar la confirmación administrativa en el navegador, apunta `PORTFOLIO_T
 - [Auditoría de funcionalidades y conexiones](AUDITORIA.md).
 - Actualiza `CV.md` y `LINKEDIN.md` fuera del repositorio, luego contrasta cargos, fechas y enlaces con `src/data/portfolio.ts`. Incorpora solo campos destinados a publicación en `profile`, `jobs`, `bugBounty`, `education`, `skills`, `credentials` y `projects`. No copies los documentos a `public/`, no los importes desde código y registra las discrepancias en `FUENTES.md`. Ejecuta las pruebas de navegación y contenido para comprobar el resultado.
 
-La base de [3d-portfolio](https://github.com/Naresh-Khatri/3d-portfolio) conserva su [licencia MIT y aviso de copyright](LICENSE).
+El modelo `keycaps.glb`, la carcasa, el cursor elástico y las muestras de tecleo proceden de [3d-portfolio, revisión `0e96988`](https://github.com/Naresh-Khatri/3d-portfolio/tree/0e9698831d68cbc5c1bab3d48a6de884fbe6a270), con su [licencia MIT y aviso de copyright](LICENSE).

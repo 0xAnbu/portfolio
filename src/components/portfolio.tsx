@@ -20,7 +20,7 @@ function SectionLink({ to, children, primary = false }: { to: Section; children:
 function SocialLinks({ section }: { section: "inicio" | "contacto" }) {
   return <div className="socials">
     {([["linkedin", "LinkedIn", Linkedin], ["github", "GitHub", Github]] as const).map(([id, name, Icon]) => (
-      <a key={id} href={profile[id]} rel="noreferrer" onClick={() => record("external", section, id)}><Icon size={17} aria-hidden="true" /> {name} <ArrowUpRight size={15} aria-hidden="true" /></a>
+      <a key={id} href={profile[id]} target="_blank" rel="noopener noreferrer" onClick={() => record("external", section, id)}><Icon size={17} aria-hidden="true" /> {name} <ArrowUpRight size={15} aria-hidden="true" /></a>
     ))}
   </div>;
 }
@@ -48,12 +48,12 @@ function ProjectCards() {
           <ol className="project-flow" aria-label="Flujo de funcionamiento">{project.flow.map((step) => <li key={step}>{step}</li>)}</ol>
           <ul className="tags" aria-label="Tecnologías">{project.stack.map((item) => <li key={item}>{item}</li>)}</ul>
           <figure className="project-preview">
-            <a href={project.image.src} onClick={() => record("project", "proyectos", project.id)} aria-label={`Ampliar captura de ${project.name}`}>
+            <a href={project.image.src} target="_blank" rel="noopener" onClick={() => record("project", "proyectos", project.id)} aria-label={`Ampliar captura de ${project.name} (nueva pestaña)`}>
               <Image src={project.image.src} alt={project.image.alt} width={project.image.width} height={project.image.height} unoptimized />
             </a>
             <figcaption>{project.image.caption}</figcaption>
           </figure>
-          <a className="text-link" href={project.href} rel="noreferrer" onClick={() => record("external", "proyectos", project.id)}>Consultar código <ArrowUpRight size={15} aria-hidden="true" /></a>
+          <a className="text-link" href={project.href} target="_blank" rel="noopener noreferrer" onClick={() => record("external", "proyectos", project.id)}>Consultar código <ArrowUpRight size={15} aria-hidden="true" /></a>
         </div>
       </details>
     </article>
@@ -182,11 +182,11 @@ export default function Portfolio({ contactEnabled }: { contactEnabled: boolean 
             <article id="bug-bounty"><span>Investigación independiente ({bugBounty.period.toLowerCase()})</span><h3>Bug bounty en HackerOne</h3><p>{bugBounty.description}</p><p>{bugBounty.method}</p></article>
             {jobs.map(job => <article key={job.organization}><span>{job.period}</span><h3>{job.role} en {job.organization}</h3><p>{job.description}</p></article>)}
             <article><span>Laboratorios desde septiembre de 2024</span><h3>Evaluación ofensiva en entornos controlados</h3><p>Practico reconocimiento, enumeración, revisión de permisos y validación de hallazgos en redes, Active Directory y sistemas Linux y Windows. Distingo la práctica en laboratorio del trabajo para clientes.</p>
-              <div className="socials">{([["hackthebox", "Hack The Box"], ["tryhackme", "TryHackMe"]] as const).map(([id, label]) => <a key={id} href={profile[id]} rel="noreferrer" onClick={() => record("external", "experiencia", id)}>{label} <ArrowUpRight size={15} aria-hidden="true" /></a>)}</div>
+              <div className="socials">{([["hackthebox", "Hack The Box"], ["tryhackme", "TryHackMe"]] as const).map(([id, label]) => <a key={id} href={profile[id]} target="_blank" rel="noopener noreferrer" onClick={() => record("external", "experiencia", id)}>{label} <ArrowUpRight size={15} aria-hidden="true" /></a>)}</div>
             </article>
           </div>
           <h3 id="credenciales" tabIndex={-1} className="credential-heading">Certificaciones</h3>
-          <ul className="credentials">{credentials.map(({ name, issuer, date, links }) => <li key={name}><strong><span className="credential-links">{links.map(({ name, href },i) => <a key={href} href={href} rel="noreferrer" onClick={() => record("external", "experiencia", "credenciales")}>{i > 0 ? ' / ':''}{name} <ArrowUpRight size={13} aria-hidden="true" /></a>)}</span></strong><span className="issuer-container">{issuer} | <span className="credential-date">{date}</span></span></li>)}</ul>
+          <ul className="credentials">{credentials.map(({ name, issuer, date, links }) => <li key={name}><strong><span className="credential-links">{links.map(({ name, href },i) => <a key={href} href={href} target="_blank" rel="noopener noreferrer" onClick={() => record("external", "experiencia", "credenciales")}>{i > 0 ? ' / ':''}{name} <ArrowUpRight size={13} aria-hidden="true" /></a>)}</span></strong><span className="issuer-container">{issuer} | <span className="credential-date">{date}</span></span></li>)}</ul>
           <h3 className="credential-heading">Formación</h3>
           <ul className="education">{education.map(([title, organization, period]) => <li key={title}><strong>{title}</strong><span>{organization} ({period})</span></li>)}</ul>
           <p>Español y catalán nativos. Inglés C1 (Aptis ESOL).</p>
@@ -200,6 +200,6 @@ export default function Portfolio({ contactEnabled }: { contactEnabled: boolean 
         </section>
       </main>
     </div>
-    <footer className="site-footer"><div className="site-shell"><span>{profile.name} <span className="footer-handle">(0xAnbu)</span></span><a href="/privacidad">Privacidad y analítica</a><a href="#inicio" onClick={() => record("navigation", "inicio")}>Volver arriba <ArrowUp size={15} aria-hidden="true" /></a></div></footer>
+    <footer className="site-footer"><div className="site-shell"><span>{profile.name} <span className="footer-handle">(0xAnbu)</span></span><a href="/privacidad" target="_blank" rel="noopener">Privacidad y analítica</a><a href="#inicio" onClick={() => record("navigation", "inicio")}>Volver arriba <ArrowUp size={15} aria-hidden="true" /></a></div></footer>
   </>;
 }
