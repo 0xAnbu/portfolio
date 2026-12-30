@@ -159,6 +159,8 @@ html[data-elastic-pointer] :is(body,a,button,summary,canvas) { cursor: none !imp
 .project-flow { display: flex; flex-wrap: wrap; gap: .35rem; margin-block: .85rem; }
 .project-flow li:not(:last-child)::after { content: " →"; color: var(--highlight); }
 .contact-section .socials a { border: 1px solid var(--border); border-radius: .35rem; padding: .55rem .85rem; background: var(--panel); }
+.cv-download, .cv-languages { display: flex; flex-wrap: wrap; gap: .65rem; }
+.cv-download { margin-top: 1.15rem; }
 .contact-form { display: grid; gap: .5rem; margin-top: 1.2rem; }
 .contact-form label { font-weight: 650; }
 .contact-form :is(input,textarea) { width: 100%; background: var(--panel); border: 1px solid var(--border); border-radius: .35rem; padding: .48rem .7rem; }

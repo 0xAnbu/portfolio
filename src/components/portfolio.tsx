@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowDown, ArrowDownRight, ArrowRight, ArrowUpRight, ChevronDown, Github, Layers3, Linkedin, Moon, Shield, Sun } from "lucide-react";
+import { ArrowDown, ArrowDownRight, ArrowRight, ArrowUpRight, ChevronDown, Download, Github, Layers3, Linkedin, Moon, Shield, Sun } from "lucide-react";
 import Image from "next/image";
 import { useTheme } from "next-themes";
 import { useEffect, useState, type ReactNode } from "react";
@@ -22,6 +22,21 @@ function SocialLinks({ section }: { section: "inicio" | "contacto" }) {
     {([["linkedin", "LinkedIn", Linkedin], ["github", "GitHub", Github]] as const).map(([id, name, Icon]) => (
       <a key={id} href={profile[id]} target="_blank" rel="noopener noreferrer" onClick={() => record("external", section, id)}><Icon size={17} aria-hidden="true" /> {name} <ArrowUpRight size={15} aria-hidden="true" /></a>
     ))}
+  </div>;
+}
+
+function CvDownload() {
+  const [language, setLanguage] = useState<"es" | "en">("es");
+  return <div className="cv-download">
+    <div className="cv-languages" role="group" aria-label="Idioma del CV">
+      {([["es", "Español"], ["en", "English"]] as const).map(([id, label]) => (
+        <button key={id} type="button" lang={id} aria-pressed={language === id}
+          className={language === id ? "pill primary" : "pill"} onClick={() => setLanguage(id)}>{label}</button>
+      ))}
+    </div>
+    <a className="pill" href={`/assets/cv/${language}/Javier_Palacios_CV.pdf`} download="Javier_Palacios_CV.pdf">
+      Descargar CV <Download size={17} aria-hidden="true" />
+    </a>
   </div>;
 }
 
@@ -196,6 +211,7 @@ export default function Portfolio({ contactEnabled }: { contactEnabled: boolean 
           <SectionHeading caption="Contacto profesional" title="Hablemos" />
           <p className="lead">Si buscas un perfil técnico especializado en seguridad ofensiva, estaré encantado de conocerte.</p>
           <SocialLinks section="contacto" />
+          <CvDownload />
           <PortfolioContact enabled={contactEnabled} track={(target) => record("contact", "contacto", target)} />
         </section>
       </main>

@@ -13,7 +13,7 @@ export const SORTS = ["ultima", "primera", "visitas", "acciones"] as const;
 export type VisitorSort = (typeof SORTS)[number];
 export type Filters = {
   from: number; until: number; type: EventType | null; section: Section | null;
-  visitor: string | null; sort: VisitorSort; visitorsPage: number; eventsPage: number;
+  visitor: string | null; ip: string | null; sort: VisitorSort; visitorsPage: number; eventsPage: number;
 };
 export type Removal = { kind: "events"; refs: readonly string[] } | { kind: "visitor"; uuid: string } | { kind: "identified" | "all" };
 
@@ -115,6 +115,7 @@ export async function readDashboard(filters: Filters, now: number) {
   if (filters.type) where += ` AND type = $${params.push(filters.type)}`;
   if (filters.section) where += ` AND section = $${params.push(filters.section)}`;
   if (filters.visitor) where += ` AND visitor_uuid = $${params.push(filters.visitor)}`;
+  if (filters.ip) where += ` AND ip = $${params.push(filters.ip)}`;
   const counts = "COUNT(*) AS events, COUNT(DISTINCT ip) AS ips, COUNT(*) FILTER (WHERE type = 'visit') AS visits";
   return transaction(async db => {
     const n = params.length;

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -357,9 +358,10 @@ async function tuning() {
   assert(await ev("document.activeElement?.matches('.topology-reset')"),"Restablecer no recibe el clic con magnetismo");
   assert.equal(await ev("introSteps.length"),6,"La introducción se repitió al volver arriba");
 
-  const links = await ev(`[...document.querySelectorAll('a[href]')].map(a=>[a.getAttribute('href'),a.target,a.rel])`);
-  for (const [href,target,rel] of links) {
+  const links = await ev(`[...document.querySelectorAll('a[href]')].map(a=>[a.getAttribute('href'),a.target,a.rel,a.download])`);
+  for (const [href,target,rel,download] of links) {
     if (href.startsWith("#")) assert.notEqual(target,"_blank",href);
+    else if (download) { assert.equal(new URL(href, origin).origin, origin); assert.notEqual(target, "_blank"); }
     else { assert.equal(target,"_blank",href); assert(rel.split(" ").includes("noopener"),href); }
   }
   const preview = ".project-preview a";
@@ -441,6 +443,34 @@ async function footer() {
   console.log("Pie de página en texto plano y UUID de primera carga verificados en móvil, sin clics.");
 }
 
+async function cvDownloads() {
+  const directory = await mkdtemp(join(tmpdir(), "portfolio-cv-"));
+  const file = join(directory, "Javier_Palacios_CV.pdf");
+  const link = "#contacto .cv-download a";
+  try {
+    await call("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: directory });
+    await moments(link);
+    const point = await center(link);
+    await mouse("mouseMoved", { x: point.x - 9, y: point.y });
+    await until(`Math.abs(parseFloat(getComputedStyle(${$(link)}).translate)) > 1`);
+    await snapshot("contacto-cv");
+    for (const language of ["es", "en"]) {
+      if (language === "en") await click('#contacto button[lang="en"]');
+      await click(link);
+      const downloaded = await waitFor(async () => {
+        try { return await readFile(file); }
+        catch (error) { if (error.code !== "ENOENT") throw error; }
+      }, `descarga del CV (${language})`);
+      assert.deepEqual(downloaded, await readFile(new URL(`../public/assets/cv/${language}/Javier_Palacios_CV.pdf`, import.meta.url)));
+      await unlink(file);
+    }
+  } finally {
+    try { await call("Browser.setDownloadBehavior", { behavior: "default" }); }
+    finally { await rm(directory, { recursive: true, force: true }); }
+  }
+  console.log("Contacto: selector de idioma, descarga magnética y ambos PDF con el mismo nombre.");
+}
+
 async function interactions() {
   await viewport(1366, 768, false, "dark", false);
   await ready();
@@ -504,6 +534,7 @@ async function interactions() {
   await until(`document.documentElement.hasAttribute('data-elastic-pointer') && ${$('.elastic-dot')}.style.opacity === '0' && ${$('.elastic-blob')}.getBoundingClientRect().width > 54`);
   assert(Math.abs((await center(".theme-switch")).x-theme.x)>1,"El cursor no atrajo el control original");
   await snapshot("cursor-magnetico");
+  await cvDownloads();
   await call("Emulation.setEmulatedMedia",{features:[{name:"prefers-reduced-motion",value:"reduce"}]});
   await until(`getComputedStyle(${ $('.elastic-cursor') }).display === 'none'`);
   await ev(`${$(node('experiencia'))}.focus()`);
@@ -788,6 +819,10 @@ async function visual() {
   else if (process.argv.includes("--footer")) await footer();
   else if (process.argv.includes("--tuning")) await tuning();
   else if (process.argv.includes("--interactions")) await interactions();
+  else if (process.argv.includes("--cv")) {
+    await viewport(1366, 768, false, "dark", false);
+    await cvDownloads();
+  }
   else {
     if (!process.argv.includes("--loading")) { await full(); await tuning(); await firstTouchSound(); }
     await loading();

@@ -4,7 +4,7 @@ import { boundedText } from "@/lib/portfolio-telemetry-body";
 import {
   EVENT_TYPES, SECTIONS, isEventType, isSection, type EventType, type Section,
 } from "@/lib/portfolio-telemetry-events";
-import { DASHBOARD_HEADERS, isUuid, requestContext, safeEqual, sameOrigin, sessionCookie } from "@/lib/portfolio-telemetry-ingress.mjs";
+import { DASHBOARD_HEADERS, isUuid, normalizeIp, requestContext, safeEqual, sameOrigin, sessionCookie } from "@/lib/portfolio-telemetry-ingress.mjs";
 import {
   DAY_MS, deleteEvents, EVENTS_PER_PAGE, getRetentionDays, readDashboard, SORTS,
   type DailyCounts, type Filters, type Removal, type StoredEvent, type VisitorRow, type VisitorSort,
@@ -114,6 +114,7 @@ function dashboardQuery(filters: Filters) {
   if (filters.type) params.set("type", filters.type);
   if (filters.section) params.set("section", filters.section);
   if (filters.visitor) params.set("visitor", filters.visitor);
+  if (filters.ip) params.set("ip", filters.ip);
   if (filters.visitorsPage > 1) params.set("vp", String(filters.visitorsPage));
   if (filters.eventsPage > 1) params.set("ep", String(filters.eventsPage));
   return params;
@@ -171,6 +172,7 @@ function filterForm(filters: Filters) {
     <label>Evento<select name="type"><option value="">Todos</option>${options(EVENT_TYPES, eventLabels, filters.type)}</select></label>
     <label>Sección<select name="section"><option value="">Todas</option>${options(SECTIONS, sectionLabels, filters.section)}</select></label>
     <label>UUID del visitante<input name="visitor" value="${html(filters.visitor ?? "")}" maxlength="36" autocomplete="off"></label>
+    <label>Dirección IP<input name="ip" value="${html(filters.ip ?? "")}" maxlength="45" autocomplete="off" spellcheck="false"></label>
     <label>Orden de visitantes<select name="sort">${options(SORTS, orderLabels, filters.sort)}</select></label>
     <button type="submit">Aplicar filtros</button><a href="/interactions">Restablecer</a>
   </form>`;
@@ -286,11 +288,13 @@ async function renderDashboard(request: Request, csrf: string) {
   const retention = getRetentionDays();
   const end = today + DAY_MS;
   const defaults: Filters = { from: end - Math.min(retention, 30) * DAY_MS, until: end, type: null, section: null,
-    visitor: null, sort: "ultima", visitorsPage: 1, eventsPage: 1 };
+    visitor: null, ip: null, sort: "ultima", visitorsPage: 1, eventsPage: 1 };
   const params = new URL(request.url).searchParams;
   const type = params.get("type") || null;
   const section = params.get("section") || null;
   const visitor = params.get("visitor")?.trim().toLowerCase() || null;
+  const requestedIp = params.get("ip")?.trim();
+  const ip = normalizeIp(requestedIp);
   const sort = (params.get("sort") || "ultima") as VisitorSort;
   const visitorsPage = Number(params.get("vp") || "1");
   const eventsPage = Number(params.get("ep") || "1");
@@ -298,12 +302,15 @@ async function renderDashboard(request: Request, csrf: string) {
   const to = dateParam(params.get("to"));
   const until = (to ?? today) + DAY_MS;
   const start = from ?? until - (visitor ? retention : Math.min(retention, 30)) * DAY_MS;
+  if (requestedIp && !ip) {
+    return document(`${filterForm(defaults)}<p class="notice" role="alert">Introduce una dirección IPv4 o IPv6 válida.</p>`, 400);
+  }
   if (!(start < until) || (type !== null && !isEventType(type)) || (section !== null && !isSection(section)) ||
       (visitor !== null && !isUuid(visitor)) || !SORTS.includes(sort) ||
       ![visitorsPage, eventsPage].every(page => Number.isSafeInteger(page) && page >= 1 && page <= 10_000)) {
     return document(`${filterForm(defaults)}<p class="notice" role="alert">Los filtros no son válidos. Comprueba el intervalo de fechas, el evento y la sección.</p>`, 400);
   }
-  const filters: Filters = { from: start, until, type, section, visitor, sort, visitorsPage, eventsPage };
+  const filters: Filters = { from: start, until, type, section, visitor, ip: ip ?? null, sort, visitorsPage, eventsPage };
   const data = await readDashboard(filters, now);
   const firstDay = Math.max(start, Math.floor((now - retention * DAY_MS) / DAY_MS) * DAY_MS);
   return document(`${filterForm(filters)}
